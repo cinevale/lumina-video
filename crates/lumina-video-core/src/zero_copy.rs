@@ -898,7 +898,7 @@ pub mod linux {
     /// - `dmabuf` must contain a valid DMABuf file descriptor
     /// - The DMABuf must remain valid for the lifetime of the returned texture
     /// - The caller must ensure the DMABuf fd is not closed while the texture is in use
-    /// - The fd ownership IS transferred to Vulkan - do NOT close it after this call
+    /// - The caller keeps ownership of the fd: Vulkan imports a duplicate
     /// - The DMABuf content must match the specified width, height, and format
     ///
     /// # Required Vulkan Extensions
@@ -1098,11 +1098,6 @@ pub mod linux {
             // Step 2: Get memory requirements
             let mem_requirements = vk_device.get_image_memory_requirements(vk_image);
 
-            // Step 3: Import external memory from DMABuf fd
-            let mut import_memory_info = vk::ImportMemoryFdInfoKHR::default()
-                .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
-                .fd(dmabuf.fd());
-
             // Find suitable memory type (device local preferred)
             let memory_type_index = find_memory_type_index(
                 instance,
@@ -1127,6 +1122,21 @@ pub mod linux {
                 )
             })?;
 
+            // Step 3: Import external memory from DMABuf fd. A successful import owns the fd it
+            // is given, and the surface's owner still owns its own, so Vulkan gets a duplicate.
+            let import_fd = libc::dup(dmabuf.fd());
+            if import_fd < 0 {
+                let e = std::io::Error::last_os_error();
+                vk_device.destroy_image(vk_image, None);
+                return Err(ZeroCopyError::InvalidResource(format!(
+                    "Failed to dup DMABuf fd {}: {e}",
+                    dmabuf.fd()
+                )));
+            }
+            let mut import_memory_info = vk::ImportMemoryFdInfoKHR::default()
+                .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
+                .fd(import_fd);
+
             let memory_allocate_info = vk::MemoryAllocateInfo::default()
                 .allocation_size(mem_requirements.size)
                 .memory_type_index(memory_type_index)
@@ -1135,6 +1145,8 @@ pub mod linux {
             let device_memory = vk_device
                 .allocate_memory(&memory_allocate_info, None)
                 .map_err(|e| {
+                    // A failed import leaves the fd with us.
+                    libc::close(import_fd);
                     vk_device.destroy_image(vk_image, None);
                     ZeroCopyError::TextureCreationFailed(format!(
                         "vkAllocateMemory (DMABuf import) failed: {:?}",
@@ -1266,7 +1278,7 @@ pub mod linux {
     ///
     /// - `dmabuf` must contain valid DMABuf file descriptors for all planes
     /// - The DMABufs must remain valid for the lifetime of the returned textures
-    /// - The fd ownership IS transferred to Vulkan - do NOT close them after this call
+    /// - The caller keeps ownership of the fds: Vulkan imports duplicates
     ///
     /// # Arguments
     ///
@@ -1459,7 +1471,7 @@ pub mod linux {
     ///
     /// - `planes` must contain valid DMABuf plane handles with the same FD
     /// - The DMABuf must remain valid for the lifetime of the returned textures
-    /// - The fd ownership IS transferred to Vulkan - do NOT close it after this call
+    /// - The caller keeps ownership of the fd: Vulkan imports a duplicate
     ///
     /// # Arguments
     ///
@@ -1543,7 +1555,7 @@ pub mod linux {
             _ => unreachable!(),
         };
 
-        // Import each plane as a separate texture using dup'd FD
+        // Import each plane as a separate texture from the same FD
         let mut textures = Vec::with_capacity(plane_specs.len());
 
         for (i, ((plane_width, plane_height, wgpu_format), plane)) in
@@ -1554,37 +1566,9 @@ pub mod linux {
                 i, plane_width, plane_height, wgpu_format, plane.offset, plane.stride, plane.size
             );
 
-            // Each plane import needs its own FD since Vulkan takes ownership
-            // For the first plane, we use the original fd
-            // For subsequent planes, we dup the fd
-            let plane_fd = if i == 0 {
-                fd
-            } else {
-                let dup_fd = libc::dup(fd);
-                if dup_fd < 0 {
-                    warn!(
-                        "Failed to dup DMABuf fd {} for plane {}: {}",
-                        fd,
-                        i,
-                        std::io::Error::last_os_error()
-                    );
-                    return Err(ZeroCopyError::InvalidResource(format!(
-                        "Failed to dup DMABuf fd for plane {}: {}",
-                        i,
-                        std::io::Error::last_os_error()
-                    )));
-                }
-                dup_fd
-            };
-
             // Create a single-plane handle for this plane with the correct offset
-            let single_plane_handle = DmaBufHandle::single_plane(
-                plane_fd,
-                plane.size,
-                plane.offset,
-                plane.stride,
-                modifier,
-            );
+            let single_plane_handle =
+                DmaBufHandle::single_plane(fd, plane.size, plane.offset, plane.stride, modifier);
 
             // Import using the existing single-plane function
             match import_dmabuf(
@@ -1598,14 +1582,6 @@ pub mod linux {
                     textures.push(texture);
                 }
                 Err(e) => {
-                    // Close the dup'd FD for this plane since import_dmabuf failed
-                    // (import_dmabuf takes ownership on success, but on failure we must clean up)
-                    // Note: plane 0 uses the original fd which caller owns, so only close if i > 0
-                    if i > 0 {
-                        unsafe {
-                            libc::close(plane_fd);
-                        }
-                    }
                     warn!(
                         "Failed to import plane {} from single-FD layout: {:?}",
                         i, e

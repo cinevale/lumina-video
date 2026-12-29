@@ -5,6 +5,9 @@
 
 mod common;
 
+#[path = "common/counting.rs"]
+mod counting;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -421,6 +424,7 @@ fn the_audio_thread_sends_bursts_and_drives_the_clock_in_passthrough() {
             sink: Box::new(sink.clone()),
             lip_sync_offset: Duration::ZERO,
         }),
+        None,
     )
     .unwrap();
     let handle = thread.handle();
@@ -451,6 +455,37 @@ fn the_audio_thread_sends_bursts_and_drives_the_clock_in_passthrough() {
     assert!(data_bursts > 5, "{data_bursts} AC-3 bursts");
     drop(thread);
     assert!(!sink.0.lock().unwrap().open);
+}
+
+#[cfg(any(
+    all(target_os = "linux", feature = "device-audio"),
+    target_os = "macos",
+    target_os = "windows"
+))]
+#[test]
+fn passthrough_opens_through_the_given_providers() {
+    use lumina_video_core::audio_passthrough::PassthroughOutput;
+    use lumina_video_core::frame_queue::AudioThread;
+    if !common::ffmpeg_available() {
+        return;
+    }
+    let dir = common::scratch_dir("pt-providers");
+    let file = single(&dir, "ac3", "mkv");
+    let (providers, opened) = counting::counting_providers();
+    let thread = AudioThread::with_passthrough(
+        file.to_str().unwrap(),
+        None,
+        None,
+        receiver(),
+        Some(PassthroughOutput {
+            sink: Box::new(SharedSink::default()),
+            lip_sync_offset: Duration::ZERO,
+        }),
+        Some(providers),
+    )
+    .unwrap();
+    counting::wait_for(&opened, "demuxer");
+    drop(thread);
 }
 
 #[test]

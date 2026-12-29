@@ -839,7 +839,7 @@ impl AudioThread {
         media: Option<crate::media_info::MediaInfoHandle>,
         caps: crate::audio_passthrough::AudioOutputCaps,
     ) -> Option<Self> {
-        Self::with_passthrough(url, video_start_time, media, caps, None)
+        Self::with_passthrough(url, video_start_time, media, caps, None, None)
     }
 
     pub fn with_passthrough(
@@ -848,6 +848,7 @@ impl AudioThread {
         media: Option<crate::media_info::MediaInfoHandle>,
         caps: crate::audio_passthrough::AudioOutputCaps,
         passthrough: Option<crate::audio_passthrough::PassthroughOutput>,
+        providers: Option<Arc<crate::media_backend::MediaProviders>>,
     ) -> Option<Self> {
         let (command_tx, command_rx) = crossbeam_channel::unbounded();
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -870,6 +871,7 @@ impl AudioThread {
                     &stop,
                     &caps,
                     output,
+                    providers.clone(),
                 ) {
                     crate::audio_passthrough::PassthroughExit::Stop => return,
                     crate::audio_passthrough::PassthroughExit::Pcm {
@@ -894,6 +896,7 @@ impl AudioThread {
                 media,
                 caps,
                 resume,
+                providers,
             );
         });
 
@@ -1262,8 +1265,11 @@ fn run_passthrough(
     stop: &Arc<AtomicBool>,
     caps: &crate::audio_passthrough::AudioOutputCaps,
     output: crate::audio_passthrough::PassthroughOutput,
+    providers: Option<Arc<crate::media_backend::MediaProviders>>,
 ) -> crate::audio_passthrough::PassthroughExit {
-    let Some(providers) = crate::media_backend::default_providers() else {
+    let Some(providers) =
+        providers.or_else(|| crate::media_backend::default_providers().map(Arc::new))
+    else {
         return crate::audio_passthrough::PassthroughExit::Pcm {
             track: None,
             position: Duration::ZERO,
@@ -1290,6 +1296,7 @@ fn run_passthrough(
         target_os = "windows"
     )
 ))]
+#[allow(clippy::too_many_arguments)] // thread entry: each argument is state moved into the thread
 fn audio_thread_main(
     url: String,
     handle: crate::audio::AudioHandle,
@@ -1298,6 +1305,7 @@ fn audio_thread_main(
     media: Option<crate::media_info::MediaInfoHandle>,
     caps: crate::audio_passthrough::AudioOutputCaps,
     resume: Option<PcmResume>,
+    providers: Option<Arc<crate::media_backend::MediaProviders>>,
 ) {
     use crate::audio::AudioPlayer;
     use crate::audio_ring_buffer::RingBufferConfig;
@@ -1312,10 +1320,11 @@ fn audio_thread_main(
         }
     };
 
-    let mut decoder = match AudioDecoder::new_on_video_timeline_cancellable(
+    let mut decoder = match AudioDecoder::new_on_video_timeline_with_providers(
         &url,
         device_sample_rate,
         Arc::clone(&stop_flag),
+        providers,
     ) {
         Ok(d) => d,
         Err(e) => {

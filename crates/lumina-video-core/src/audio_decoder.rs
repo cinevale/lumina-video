@@ -37,7 +37,7 @@ pub struct AudioMetadata {
 #[cfg(not(target_arch = "wasm32"))]
 mod imp {
     use super::*;
-    use crate::media_backend::{default_providers, AudioOutput, MediaError};
+    use crate::media_backend::{default_providers, AudioOutput, MediaError, MediaProviders};
     use crate::media_decoder::MediaAudioDecoder;
 
     pub struct AudioDecoder {
@@ -62,7 +62,18 @@ mod imp {
             target_sample_rate: u32,
             cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
         ) -> Result<Self, AudioError> {
-            Self::open_cancellable(url, target_sample_rate, true, cancel)
+            Self::open_cancellable(url, target_sample_rate, true, cancel, None)
+        }
+
+        /// As [`new_on_video_timeline_cancellable`](Self::new_on_video_timeline_cancellable),
+        /// opening through `providers` (`None` = `default_providers()`).
+        pub fn new_on_video_timeline_with_providers(
+            url: &str,
+            target_sample_rate: u32,
+            cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+            providers: Option<std::sync::Arc<MediaProviders>>,
+        ) -> Result<Self, AudioError> {
+            Self::open_cancellable(url, target_sample_rate, true, cancel, providers)
         }
 
         fn open(url: &str, target_sample_rate: u32, relative: bool) -> Result<Self, AudioError> {
@@ -71,6 +82,7 @@ mod imp {
                 target_sample_rate,
                 relative,
                 std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                None,
             )
         }
 
@@ -79,27 +91,26 @@ mod imp {
             target_sample_rate: u32,
             relative: bool,
             cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+            providers: Option<std::sync::Arc<MediaProviders>>,
         ) -> Result<Self, AudioError> {
-            let providers = default_providers()
+            let providers = providers
+                .or_else(|| default_providers().map(std::sync::Arc::new))
                 .ok_or_else(|| AudioError::DecoderInit("no media backend built".into()))?;
             let output = AudioOutput {
                 sample_rate: target_sample_rate,
                 channels: 2,
             };
-            let inner = MediaAudioDecoder::open_cancellable(
-                url,
-                std::sync::Arc::new(providers),
-                output,
-                relative,
-                cancel,
-            )
-            .map_err(|e| match e {
-                MediaError::Open(s) if s.contains("No audio stream") => AudioError::NoAudioStream,
-                MediaError::Open(s) => AudioError::OpenFailed(s),
-                MediaError::Unsupported(s) => AudioError::DecoderInit(s),
-                MediaError::Decode(s) => AudioError::DecodeFailed(s),
-                MediaError::Seek(s) => AudioError::SeekFailed(s),
-            })?;
+            let inner =
+                MediaAudioDecoder::open_cancellable(url, providers, output, relative, cancel)
+                    .map_err(|e| match e {
+                        MediaError::Open(s) if s.contains("No audio stream") => {
+                            AudioError::NoAudioStream
+                        }
+                        MediaError::Open(s) => AudioError::OpenFailed(s),
+                        MediaError::Unsupported(s) => AudioError::DecoderInit(s),
+                        MediaError::Decode(s) => AudioError::DecodeFailed(s),
+                        MediaError::Seek(s) => AudioError::SeekFailed(s),
+                    })?;
             let metadata = Self::metadata_of(&inner);
             tracing::info!(
                 "Audio: {}Hz -> {}Hz, {} channels, codec: {}",

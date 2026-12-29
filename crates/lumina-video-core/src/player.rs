@@ -171,6 +171,8 @@ pub struct CorePlayer {
     /// Linux zero-copy metrics
     #[cfg(target_os = "linux")]
     linux_zero_copy_metrics: Arc<Mutex<Option<Arc<crate::linux_video::ZeroCopyMetrics>>>>,
+    /// Providers for the decoder and audio thread; `None` means `default_providers()`.
+    providers: Option<Arc<crate::media_backend::MediaProviders>>,
 }
 
 impl CorePlayer {
@@ -220,7 +222,19 @@ impl CorePlayer {
             android_player_id: 0,
             #[cfg(target_os = "linux")]
             linux_zero_copy_metrics: Arc::new(Mutex::new(None)),
+            providers: None,
         }
+    }
+
+    /// A player whose video decoder, demuxer, audio and subtitles come from `providers` instead of
+    /// `default_providers()`. Audio plays as with [`new`](Self::new).
+    pub fn with_providers(
+        url: impl Into<String>,
+        providers: Arc<crate::media_backend::MediaProviders>,
+    ) -> Self {
+        let mut player = Self::new(url);
+        player.providers = Some(providers);
+        player
     }
 
     /// Creates a player with a pre-created decoder.
@@ -280,6 +294,7 @@ impl CorePlayer {
             android_player_id: 0,
             #[cfg(target_os = "linux")]
             linux_zero_copy_metrics: Arc::new(Mutex::new(None)),
+            providers: None,
         }
     }
 
@@ -322,8 +337,9 @@ impl CorePlayer {
 
         let url = self.url.clone();
         let init_cancel = Arc::clone(&self.init_cancel);
+        let providers = self.providers.clone();
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let _ = &init_cancel;
+        let _ = (&init_cancel, &providers);
         let (sender, promise) = Promise::new();
         self.init_promise = Some(promise);
 
@@ -366,10 +382,11 @@ impl CorePlayer {
 
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             let result: Result<Box<dyn VideoDecoderBackend + Send>, VideoError> = {
-                match crate::media_backend::default_providers() {
+                match providers.or_else(|| crate::media_backend::default_providers().map(Arc::new))
+                {
                     Some(providers) => crate::media_decoder::MediaVideoDecoder::open_with_cancel(
                         &url,
-                        Arc::new(providers),
+                        providers,
                         ffmpeg_requested(std::env::var("LUMINA_VIDEO_BACKEND").ok().as_deref()),
                         Arc::clone(&init_cancel),
                     )
@@ -526,6 +543,7 @@ impl CorePlayer {
                         self.media_info.clone(),
                         self.audio_output.clone(),
                         self.passthrough.take(),
+                        self.providers.clone(),
                     ) {
                         transfer_gain(&self.audio_handle, &audio_thread.handle());
                         self.audio_handle = audio_thread.handle();

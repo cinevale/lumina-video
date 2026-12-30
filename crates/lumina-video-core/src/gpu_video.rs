@@ -676,7 +676,7 @@ impl VideoRenderer {
                 .map_err(err)?;
                 [t, dummy(), dummy()]
             }
-            PixelFormat::Nv12 | PixelFormat::Yuv420p => {
+            PixelFormat::Nv12 | PixelFormat::P010 | PixelFormat::Yuv420p => {
                 let textures = if surface.is_single_fd {
                     unsafe {
                         zc::import_dmabuf_single_fd_multi_plane(
@@ -704,7 +704,9 @@ impl VideoRenderer {
                 .map_err(err)?;
                 let mut it = textures.into_iter();
                 match (surface.format, it.next(), it.next(), it.next()) {
-                    (PixelFormat::Nv12, Some(y), Some(uv), _) => [y, uv, dummy()],
+                    (PixelFormat::Nv12 | PixelFormat::P010, Some(y), Some(uv), _) => {
+                        [y, uv, dummy()]
+                    }
                     (PixelFormat::Yuv420p, Some(y), Some(u), Some(v)) => [y, u, v],
                     _ => return Err(GpuVideoError::Import("missing planes".into())),
                 }
@@ -712,8 +714,10 @@ impl VideoRenderer {
             PixelFormat::Rgb24 => {
                 return Err(GpuVideoError::Unsupported("rgb24 dmabuf".into()));
             }
-            PixelFormat::P010 | PixelFormat::Yuv420p10 => {
-                return Err(GpuVideoError::Unsupported("10 bit dmabuf import".into()));
+            PixelFormat::Yuv420p10 => {
+                return Err(GpuVideoError::Unsupported(
+                    "10 bit planar dmabuf import".into(),
+                ));
             }
         };
         let mut texture = self.with_planes(

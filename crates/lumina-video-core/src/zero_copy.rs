@@ -1322,7 +1322,7 @@ pub mod linux {
 
         // Validate plane count matches format
         let expected_planes = match format {
-            PixelFormat::Nv12 => 2,
+            PixelFormat::Nv12 | PixelFormat::P010 => 2,
             PixelFormat::Yuv420p => 3,
             _ => {
                 return Err(ZeroCopyError::InvalidResource(format!(
@@ -1385,6 +1385,11 @@ pub mod linux {
                 (width, height, wgpu::TextureFormat::R8Unorm),
                 // Plane 1: UV (chroma) - half resolution, RG8 (interleaved)
                 (width / 2, height / 2, wgpu::TextureFormat::Rg8Unorm),
+            ],
+            // 10 bit samples in the high bits of 16 bit words, read as 16 bit unorm like a CPU P010 frame.
+            PixelFormat::P010 => vec![
+                (width, height, wgpu::TextureFormat::R16Unorm),
+                (width / 2, height / 2, wgpu::TextureFormat::Rg16Unorm),
             ],
             PixelFormat::Yuv420p => vec![
                 // Plane 0: Y (luma) - full resolution, R8
@@ -1508,7 +1513,7 @@ pub mod linux {
 
         // Validate plane count matches format
         let expected_planes = match format {
-            PixelFormat::Nv12 => 2,
+            PixelFormat::Nv12 | PixelFormat::P010 => 2,
             PixelFormat::Yuv420p => 3,
             _ => {
                 return Err(ZeroCopyError::InvalidResource(format!(
@@ -1543,6 +1548,11 @@ pub mod linux {
                 (width, height, wgpu::TextureFormat::R8Unorm),
                 // Plane 1: UV (chroma) - half resolution, RG8 (interleaved)
                 (width / 2, height / 2, wgpu::TextureFormat::Rg8Unorm),
+            ],
+            // 10 bit samples in the high bits of 16 bit words, read as 16 bit unorm like a CPU P010 frame.
+            PixelFormat::P010 => vec![
+                (width, height, wgpu::TextureFormat::R16Unorm),
+                (width / 2, height / 2, wgpu::TextureFormat::Rg16Unorm),
             ],
             PixelFormat::Yuv420p => vec![
                 // Plane 0: Y (luma) - full resolution, R8
@@ -1613,6 +1623,8 @@ pub mod linux {
             wgpu::TextureFormat::Rgba8Unorm => Ok(vk::Format::R8G8B8A8_UNORM),
             wgpu::TextureFormat::R8Unorm => Ok(vk::Format::R8_UNORM),
             wgpu::TextureFormat::Rg8Unorm => Ok(vk::Format::R8G8_UNORM),
+            wgpu::TextureFormat::R16Unorm => Ok(vk::Format::R16_UNORM),
+            wgpu::TextureFormat::Rg16Unorm => Ok(vk::Format::R16G16_UNORM),
             wgpu::TextureFormat::Bgra8UnormSrgb => Ok(vk::Format::B8G8R8A8_SRGB),
             wgpu::TextureFormat::Rgba8UnormSrgb => Ok(vk::Format::R8G8B8A8_SRGB),
             // NV12 is a multi-plane format (Y plane + interleaved UV plane) that requires

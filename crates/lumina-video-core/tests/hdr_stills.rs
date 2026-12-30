@@ -394,9 +394,11 @@ fn first_cpu_frame(path: &std::path::Path) -> (CpuFrame, lumina_video_core::colo
     use lumina_video_core::media_backend::default_providers;
     use lumina_video_core::media_decoder::MediaVideoDecoder;
     use lumina_video_core::video::VideoDecoderBackend;
-    let mut d = MediaVideoDecoder::open(
+    // Software: the CPU reference reads planar 10 bit samples, hardware would give P010.
+    let mut d = MediaVideoDecoder::open_with(
         path.to_str().unwrap(),
         std::sync::Arc::new(default_providers().unwrap()),
+        true,
     )
     .unwrap();
     let frame = d.decode_next().unwrap().unwrap();

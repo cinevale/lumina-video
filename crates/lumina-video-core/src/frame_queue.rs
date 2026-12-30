@@ -2761,7 +2761,15 @@ impl FrameScheduler {
                 }
             }
             let ahead_tolerance = self.compute_ahead_tolerance(audio_started, gap, now);
-            let accept_tolerance = ahead_tolerance.saturating_add(LIVE_ACCEPT_JITTER_TOLERANCE);
+            // A file's picture waits on its first frame until its sound starts (or turns out to be absent): with a
+            // startup allowance it ran half a second ahead, then froze while the sound caught up. Not while the
+            // sound is held for a starved picture (that runs on its own clock), and live streams keep the allowance.
+            let accept_tolerance =
+                if self.use_audio_as_sync_master && !audio_started && self.held_sound.is_none() {
+                    Duration::ZERO
+                } else {
+                    ahead_tolerance.saturating_add(LIVE_ACCEPT_JITTER_TOLERANCE)
+                };
             let should_accept =
                 next_pts <= current_pos + accept_tolerance || self.current_frame.is_none();
 
@@ -4096,6 +4104,29 @@ mod tests {
             worst = worst.max(shown.abs_diff(audio));
         }
         assert!(worst <= STEP, "worst offset {worst:?}");
+    }
+
+    /// Regression: while a file's sound was starting (about 240 ms after the first frame), frames up to half a
+    /// second ahead were accepted, so the picture ran ahead, then froze until the sound caught up. Now the first
+    /// frame holds until the audio clock runs, and the picture follows it from there.
+    #[test]
+    fn the_first_frame_waits_for_the_sound_to_start() {
+        let mut rig = Rig::new(Duration::ZERO, Duration::ZERO);
+        rig.decode(30);
+        assert_eq!(rig.present(), Some(Duration::ZERO));
+        // The sound hasn't started: nothing past the first frame, however often the picture asks.
+        for _ in 0..20 {
+            assert_eq!(
+                rig.present(),
+                Some(Duration::ZERO),
+                "ran ahead of the sound"
+            );
+        }
+        // The sound starts; the picture follows it frame by frame.
+        rig.play_audio(STEP);
+        assert_eq!(rig.present(), Some(STEP));
+        rig.play_audio(STEP);
+        assert_eq!(rig.present(), Some(STEP * 2));
     }
 
     /// The frame due at media position `pos` for frames every `STEP` from 0: the nearest one, from the media

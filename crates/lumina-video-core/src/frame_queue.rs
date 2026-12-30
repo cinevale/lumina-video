@@ -983,6 +983,8 @@ struct AudioCommandContext<'a> {
     )
 ))]
 trait AudioSource {
+    fn decode_next(&mut self) -> Result<Option<crate::audio::AudioSamples>, String>;
+    fn is_eof(&self) -> bool;
     fn seek(&mut self, position: Duration) -> Result<(), String>;
     fn select_track(&mut self, track: u32) -> Result<(), String>;
     fn set_output_rate(&mut self, sample_rate: u32);
@@ -998,6 +1000,14 @@ trait AudioSource {
     )
 ))]
 impl AudioSource for AudioDecoder {
+    fn decode_next(&mut self) -> Result<Option<crate::audio::AudioSamples>, String> {
+        AudioDecoder::decode_next(self).map_err(|e| e.to_string())
+    }
+
+    fn is_eof(&self) -> bool {
+        AudioDecoder::is_eof(self)
+    }
+
     fn seek(&mut self, position: Duration) -> Result<(), String> {
         AudioDecoder::seek(self, position).map_err(|e| e.to_string())
     }
@@ -1442,44 +1452,55 @@ fn audio_thread_main(
             continue;
         }
 
-        // Decode the next audio samples
-        let samples = match decoder.decode_next() {
-            Ok(Some(samples)) => {
-                if state.seeking {
-                    tracing::debug!("Audio: got frame after seek, exiting seeking state");
-                    state.seeking = false;
-                }
-                state.empty_decode_count = 0;
-                samples
-            }
-            Ok(None) => {
-                let eof = decoder.is_eof();
-                if eof {
-                    feed.finish();
-                }
-                state.on_empty_decode(eof);
-                thread::sleep(Duration::from_millis(10));
-                continue;
-            }
-            Err(e) => {
-                tracing::error!("Audio decode error: {}", e);
-                thread::sleep(Duration::from_millis(10));
-                continue;
-            }
-        };
+        if let Some(wait) = feed_once(&mut decoder, &mut feed, &mut state) {
+            thread::sleep(wait);
+        }
+    }
+}
 
-        // Write decoded samples to ring buffer
-        feed.write(&samples);
-
-        // Adaptive backpressure: the ring buffer is non-blocking (overwrites on overflow),
-        // so we must throttle the decode thread. When the buffer is comfortably full,
-        // sleep for roughly one audio frame duration. When low, decode at max speed.
-        let fill = feed.fill_level();
-        let cap = feed.capacity();
-        if fill > cap / 2 {
-            thread::sleep(Duration::from_millis(20));
-        } else if fill > cap / 4 {
-            thread::sleep(Duration::from_millis(5));
+/// Decodes the next block into the ring if it has room for it; returns how long to wait before the next pass.
+///
+/// The ring overwrites when full and its reader then skips half of it (`RingBufferConsumer::read_sample`), so
+/// nothing is decoded while it's over half full. A fixed sleep after each block let blocks longer than the sleep
+/// (MP3's 24 ms against 20 ms) outrun playback: the sound skipped ahead of the picture, ran out about 15% before
+/// the end, and the audio clock stopped there.
+#[cfg(all(
+    feature = "ffmpeg",
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
+))]
+fn feed_once<D: AudioSource>(
+    decoder: &mut D,
+    feed: &mut crate::ring_feed::RingFeed,
+    state: &mut AudioWorkerState,
+) -> Option<Duration> {
+    if feed.fill_level() > feed.capacity() / 2 {
+        return Some(Duration::from_millis(5));
+    }
+    match decoder.decode_next() {
+        Ok(Some(samples)) => {
+            if state.seeking {
+                tracing::debug!("Audio: got frame after seek, exiting seeking state");
+                state.seeking = false;
+            }
+            state.empty_decode_count = 0;
+            feed.write(&samples);
+            None
+        }
+        Ok(None) => {
+            let eof = decoder.is_eof();
+            if eof {
+                feed.finish();
+            }
+            state.on_empty_decode(eof);
+            Some(Duration::from_millis(10))
+        }
+        Err(e) => {
+            tracing::error!("Audio decode error: {}", e);
+            Some(Duration::from_millis(10))
         }
     }
 }
@@ -3295,6 +3316,10 @@ mod tests {
             channels: Vec<u16>,
             reject_tracks: bool,
             while_selecting: Option<Box<dyn FnMut()>>,
+            // It decodes `blocks` stereo blocks of `block_frames` frames; `decoded` so far.
+            blocks: usize,
+            block_frames: usize,
+            decoded: usize,
         }
 
         impl FakeSource {
@@ -3305,11 +3330,33 @@ mod tests {
                     channels: Vec::new(),
                     reject_tracks: false,
                     while_selecting: None,
+                    blocks: 0,
+                    block_frames: 0,
+                    decoded: 0,
                 }
             }
         }
 
         impl AudioSource for FakeSource {
+            fn decode_next(&mut self) -> Result<Option<crate::audio::AudioSamples>, String> {
+                if self.decoded == self.blocks {
+                    return Ok(None);
+                }
+                let pts =
+                    Duration::from_secs(self.decoded as u64 * self.block_frames as u64) / RATE;
+                self.decoded += 1;
+                Ok(Some(crate::audio::AudioSamples {
+                    data: vec![0.5; self.block_frames * 2],
+                    sample_rate: RATE,
+                    channels: 2,
+                    pts,
+                }))
+            }
+
+            fn is_eof(&self) -> bool {
+                self.decoded == self.blocks
+            }
+
             fn seek(&mut self, position: Duration) -> Result<(), String> {
                 self.seeks.push(position);
                 Ok(())
@@ -3395,6 +3442,35 @@ mod tests {
                     },
                 )
             }
+        }
+
+        /// Regression: the worker slept 20 ms after each block once the ring was half full, so 24 ms MP3 blocks
+        /// outran playback by a fifth. The ring overwrote, its reader skipped half of it each time, and a 30 s clip
+        /// ran out of sound at 25.5 s, where the audio clock stopped. Plays 30 s of MP3-sized blocks through
+        /// `feed_once` on a simulated clock (a decode takes no time, a wait passes while the device plays).
+        #[test]
+        fn decoding_waits_for_playback_and_drops_nothing() {
+            let handle = AudioHandle::new();
+            let (producer, consumer) = audio_ring_buffer(RingBufferConfig::for_vod(RATE, 2));
+            let mut pump = OutputPump::new(consumer, handle.clone(), 2);
+            let mut feed = RingFeed::new(producer, handle.clone(), RATE);
+            let mut state = AudioWorkerState::new();
+            let mut source = FakeSource::new();
+            (source.blocks, source.block_frames) = (1250, 1152);
+            handle.start_playback_epoch();
+            let mut passes = 0;
+            while !(source.is_eof() && feed.fill_level() == 0) {
+                passes += 1;
+                assert!(passes < 100_000, "the feed never drained");
+                if let Some(wait) = feed_once(&mut source, &mut feed, &mut state) {
+                    let frames = (wait.as_secs_f64() * f64::from(RATE)) as usize;
+                    pump.fill_with(&mut vec![0.0f32; frames * 2], true, |s| s);
+                }
+            }
+            let metrics = feed.metrics();
+            assert_eq!(metrics.overflow_count, 0, "{metrics:?}");
+            assert_eq!(metrics.total_read, metrics.total_written, "{metrics:?}");
+            assert_eq!(handle.position_for_sync(), Duration::from_secs(30));
         }
 
         #[test]

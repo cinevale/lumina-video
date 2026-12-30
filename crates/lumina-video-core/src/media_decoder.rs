@@ -326,6 +326,8 @@ pub struct MediaVideoDecoder {
     adaptive: Option<Adaptive>,
     pending: Option<VideoFrame>,
     anchor: Option<(Instant, Duration)>,
+    /// The last frame pacing released, to spot a jump in the timestamps.
+    released_pts: Option<Duration>,
     speed: f32,
     paced: bool,
 }
@@ -333,9 +335,26 @@ pub struct MediaVideoDecoder {
 const PACING_LEAD: Duration = Duration::from_millis(300);
 const MAX_PENDING_HDR10_PLUS: usize = 64;
 const PACING_SLICE: Duration = Duration::from_millis(10);
+/// A forward jump this big between released frames is picture the file or the stream lost (a dropout, an outage), not
+/// time to wait out: pacing restarts at the frame after it. The same threshold the sound uses (`ring_feed`).
+const PACING_GAP: Duration = Duration::from_millis(500);
 const HARDWARE_MAX_CONSECUTIVE_ERRORS: u32 = 3;
 const H264_MAX_DPB_FRAMES: u32 = 16;
 const HARDWARE_MAX_PACKETS_WITHOUT_OUTPUT: u32 = 3 * H264_MAX_DPB_FRAMES;
+
+/// The anchor pacing measures `pts` from: kept, or restarted at `now` for the first frame and after a forward jump
+/// over [`PACING_GAP`] from the last released frame, so a hole in the timestamps isn't waited out in real time.
+fn pacing_anchor(
+    anchor: Option<(Instant, Duration)>,
+    released: Option<Duration>,
+    pts: Duration,
+    now: Instant,
+) -> Option<(Instant, Duration)> {
+    match anchor {
+        Some(kept) if !released.is_some_and(|last| pts > last + PACING_GAP) => Some(kept),
+        _ => Some((now, pts)),
+    }
+}
 
 fn pacing_wait(
     anchor: Option<(Instant, Duration)>,
@@ -461,6 +480,7 @@ impl MediaVideoDecoder {
             adaptive,
             pending: None,
             anchor: None,
+            released_pts: None,
             speed: 1.0,
             paced: false,
         })
@@ -704,16 +724,17 @@ impl MediaVideoDecoder {
             return Some(frame);
         }
         let now = Instant::now();
-        if self.anchor.is_none() {
-            self.anchor = Some((now, frame.pts));
-        }
+        self.anchor = pacing_anchor(self.anchor, self.released_pts, frame.pts, now);
         match pacing_wait(self.anchor, frame.pts, self.speed, now) {
             Some(wait) => {
                 std::thread::sleep(wait.min(PACING_SLICE));
                 self.pending = Some(frame);
                 None
             }
-            None => Some(frame),
+            None => {
+                self.released_pts = Some(frame.pts);
+                Some(frame)
+            }
         }
     }
 
@@ -2305,6 +2326,31 @@ mod tests {
         assert!(pacing_wait(anchor, Duration::from_millis(10_200), 1.0, t0).is_none());
         let later = t0 + Duration::from_millis(800);
         assert!(pacing_wait(anchor, Duration::from_millis(11_000), 1.0, later).is_none());
+    }
+
+    /// A 5 s hole in the timestamps (a dropout in a TS file) used to hold the next frame back for 5 s, emptying the
+    /// picture queue: the scheduler took it for an outage and paused the sound, so playback froze at the hole.
+    #[test]
+    fn pacing_restarts_after_a_jump_in_the_timestamps() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let anchor = Some((t0, ms(0)));
+        let later = t0 + ms(5_000);
+        // The next frame on: the anchor holds.
+        assert_eq!(
+            pacing_anchor(anchor, Some(ms(4_967)), ms(5_000), later),
+            anchor
+        );
+        // A hole from 5 s to 10 s: pacing restarts at the frame after it, which is due now.
+        let restarted = pacing_anchor(anchor, Some(ms(5_000)), ms(10_000), later);
+        assert_eq!(restarted, Some((later, ms(10_000))));
+        assert_eq!(pacing_wait(restarted, ms(10_000), 1.0, later), None);
+        // A seek back or a small gap keeps it; the first frame sets it.
+        assert_eq!(
+            pacing_anchor(anchor, Some(ms(5_000)), ms(5_400), later),
+            anchor
+        );
+        assert_eq!(pacing_anchor(None, None, ms(7), t0), Some((t0, ms(7))));
     }
 
     #[test]

@@ -3473,6 +3473,21 @@ mod tests {
             assert_eq!(handle.position_for_sync(), Duration::from_secs(30));
         }
 
+        /// Regression: a sound track shorter than its video (MP3 30.0 s, video 30.066 s) stopped the audio clock
+        /// at its end, so the last frames never came due and playback never ended. A seek takes that back.
+        #[test]
+        fn the_clock_runs_on_after_the_sound_ends_until_a_seek() {
+            let mut rig = Rig::new();
+            rig.start_at(Duration::ZERO);
+            rig.write_seconds(1.0);
+            rig.feed.finish();
+            rig.play_seconds(2.0);
+            assert_eq!(rig.handle.position_for_sync(), Duration::from_secs(2));
+            rig.send(DecodeCommand::Seek(Duration::ZERO));
+            rig.play_seconds(1.0);
+            assert_eq!(rig.handle.samples_played(), 0);
+        }
+
         #[test]
         fn an_accepted_track_switch_keeps_the_player_channel_count() {
             let mut rig = Rig::new();

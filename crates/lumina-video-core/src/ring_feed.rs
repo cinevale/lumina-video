@@ -50,7 +50,7 @@ impl RingFeed {
     }
 
     pub fn finish(&self) {
-        self.producer.release_prefill();
+        self.producer.finish();
     }
 
     pub fn set_speed(&self, speed: f32) -> u32 {

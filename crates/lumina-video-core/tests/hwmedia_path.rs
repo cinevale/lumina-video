@@ -99,16 +99,32 @@ fn no_hardware_in_the_backend_plays_software_and_says_why() {
 }
 
 #[test]
-fn ten_bit_stream_plays_software_and_names_the_depth() {
-    let decoder = MediaVideoDecoder::open(&fixture("counter_hevc_10bit.mkv"), providers())
+fn twelve_bit_stream_plays_software_and_names_the_depth() {
+    let dir = std::env::temp_dir().join(format!("lumina-12bit-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let path = dir.join("twelve.mkv");
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi"])
+        .args(["-i", "testsrc2=s=64x64:r=10:d=0.3", "-c:v", "libx265"])
+        .args(["-pix_fmt", "yuv420p12le", "-x265-params", "log-level=none"])
+        .arg(&path)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    assert!(
+        made,
+        "ffmpeg with 12 bit libx265 is needed to make the fixture"
+    );
+    let decoder = MediaVideoDecoder::open(path.to_str().expect("utf-8 path"), providers())
         .expect("software fallback opens");
     let info = decoder.decode_path();
     assert_eq!(info.path, DecodePath::Software);
     assert!(
-        matches!(&info.reason, DecodePathReason::CapabilityQuery(why) if why.contains("10 bit")),
+        matches!(&info.reason, DecodePathReason::CapabilityQuery(why) if why.contains("12 bit")),
         "{:?}",
         info.reason
     );
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]

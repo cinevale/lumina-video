@@ -60,17 +60,22 @@ fn plan_for(stream: &StreamInfo, output: OutputPreference) -> Result<Plan, Strin
         .as_ref()
         .map_or(0, |h| h.bit_depth)
         .max(stream.bit_depth.unwrap_or(8));
-    if depth > 8 {
+    if depth > 10 {
         return Err(format!(
-            "hwmedia route plays 8 bit video, this stream is {depth} bit"
+            "hwmedia route plays 8 and 10 bit video, this stream is {depth} bit"
         ));
     }
+    // NV12 can't hold 10 bits: hwmedia gives 10 bit CPU frames as P010.
+    let output = match output {
+        OutputPreference::Cpu(HwFormat::Nv12) if depth > 8 => OutputPreference::Cpu(HwFormat::P010),
+        other => other,
+    };
     let sets = headers.as_ref().map(|h| h.sets.clone()).unwrap_or_default();
     let config = VideoDecoderConfig {
         codec: hw_codec(kind),
         width: stream.width,
         height: stream.height,
-        bit_depth: 8,
+        bit_depth: depth,
         packaging: Packaging::AnnexB,
         side_data: if sets.is_empty() {
             Vec::new()
@@ -117,13 +122,17 @@ fn map_frame(frame: HwFrame) -> Result<DecodedVideo, MediaError> {
                 stride: first.stride,
             }],
         ),
-        HwFormat::Nv12 => {
+        HwFormat::Nv12 | HwFormat::P010 => {
             let (luma, chroma) = match planes.next() {
                 Some(chroma) => (first, chroma),
                 None => split_contiguous(first, frame.height as usize)?,
             };
             CpuFrame::new(
-                PixelFormat::Nv12,
+                if format == HwFormat::P010 {
+                    PixelFormat::P010
+                } else {
+                    PixelFormat::Nv12
+                },
                 frame.width,
                 frame.height,
                 vec![
@@ -238,7 +247,7 @@ fn native_surface(
 fn split_contiguous(mut first: HwPlane, height: usize) -> Result<(HwPlane, HwPlane), MediaError> {
     let luma_len = first.stride * height;
     if first.data.len() < luma_len {
-        return Err(MediaError::Decode("short NV12 frame".into()));
+        return Err(MediaError::Decode("short NV12/P010 frame".into()));
     }
     let chroma = HwPlane {
         data: first.data.split_off(luma_len),

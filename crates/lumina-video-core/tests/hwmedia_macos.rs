@@ -206,3 +206,39 @@ fn a_clip_longer_than_the_silence_check_stays_on_videotoolbox() {
         dec.decode_path()
     );
 }
+
+/// A VideoToolbox frame hands out the decoder's own `CVPixelBuffer` (for renderers that draw it directly, like GPUI)
+/// whose IOSurface is the one the frame points at, so nothing is copied, and says its real format: P010 for 10-bit.
+#[test]
+fn videotoolbox_frames_carry_their_pixel_buffer_and_format() {
+    use lumina_video_core::video::PixelFormat;
+    for (name, expected) in [
+        ("counter_h264.mkv", PixelFormat::Nv12),
+        ("counter_hevc_10bit.mkv", PixelFormat::P010),
+    ] {
+        let providers = Arc::new(default_providers().expect("providers"));
+        let mut dec = MediaVideoDecoder::open(&fixture(name), providers).expect("open");
+        let mut frames = 0;
+        while let Some(frame) = dec.decode_next().expect("decode") {
+            let DecodedFrame::MacOS(surface) = &frame.frame else {
+                panic!(
+                    "{name}: expected a VideoToolbox frame, {:?}",
+                    dec.decode_path()
+                );
+            };
+            let buffer = surface.pixel_buffer().expect("the decoder's CVPixelBuffer");
+            let behind =
+                objc2_core_video::CVPixelBufferGetIOSurface(Some(buffer)).expect("an IOSurface");
+            assert_eq!(
+                objc2_core_foundation::CFRetained::as_ptr(&behind)
+                    .as_ptr()
+                    .cast::<std::ffi::c_void>(),
+                surface.io_surface,
+                "{name}: the pixel buffer isn't the frame's own surface"
+            );
+            assert_eq!(surface.format, expected, "{name}: frame {frames}");
+            frames += 1;
+        }
+        assert_eq!(frames, 30, "{name}: {:?}", dec.decode_path());
+    }
+}

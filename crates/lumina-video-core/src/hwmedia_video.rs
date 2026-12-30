@@ -230,16 +230,41 @@ fn native_surface(
                 .owner
                 .clone()
                 .ok_or_else(|| MediaError::Decode("native frame without an owner".into()))?;
+            // A VideoToolbox frame's handle is its CVPixelBuffer, kept alive by `owner` (hwmedia
+            // `apple/frames.rs:197-201`): take our own reference, for renderers that draw it directly.
+            let pixel_buffer = (native.kind == NativeKind::CvPixelBuffer)
+                .then(|| {
+                    std::ptr::NonNull::new(native.handle as *mut objc2_core_video::CVPixelBuffer)
+                })
+                .flatten()
+                // SAFETY: the pointer is a live CVPixelBuffer while `owner` lives (held above); retaining it gives
+                // this surface its own reference, independent of `owner`.
+                .map(|buffer| unsafe { objc2_core_foundation::CFRetained::retain(buffer) });
+            // 10-bit frames come as P010 (x420 / xf20); everything else VideoToolbox hands out here is NV12.
+            let format = match pixel_buffer
+                .as_deref()
+                .map(objc2_core_video::CVPixelBufferGetPixelFormatType)
+            {
+                Some(objc2_core_video::kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
+                | Some(objc2_core_video::kCVPixelFormatType_420YpCbCr10BiPlanarFullRange) => {
+                    PixelFormat::P010
+                }
+                _ => PixelFormat::Nv12,
+            };
             // SAFETY: the owner keeps the CVPixelBuffer, and with it the IOSurface, alive for the surface's lifetime.
             let surface = unsafe {
                 MacOSGpuSurface::new(
                     surface as *mut std::ffi::c_void,
                     width,
                     height,
-                    PixelFormat::Nv12,
+                    format,
                     None,
                     owner,
                 )
+            };
+            let surface = match pixel_buffer {
+                Some(buffer) => surface.with_pixel_buffer(buffer),
+                None => surface,
             };
             Ok(DecodedFrame::MacOS(surface))
         }

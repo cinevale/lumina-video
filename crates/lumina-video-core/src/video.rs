@@ -85,6 +85,9 @@ pub struct MacOSGpuSurface {
     /// Reference to keep the underlying CVPixelBuffer alive.
     /// Uses Arc<dyn Any + Send + Sync> to hide objc2 types from public API.
     _owner: Arc<dyn std::any::Any + Send + Sync>,
+    /// The decoder's own `CVPixelBuffer`, when the frame came as one (VideoToolbox through hwmedia), for renderers
+    /// that take it directly (GPUI's `VideoImage::PixelBuffer`) instead of the IOSurface.
+    pixel_buffer: Option<objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -117,7 +120,26 @@ impl MacOSGpuSurface {
             format,
             cpu_fallback,
             _owner: owner,
+            pixel_buffer: None,
         }
+    }
+
+    /// Attaches the decoder's `CVPixelBuffer` behind `io_surface`, for renderers that draw it directly.
+    #[must_use]
+    pub fn with_pixel_buffer(
+        mut self,
+        pixel_buffer: objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>,
+    ) -> Self {
+        self.pixel_buffer = Some(pixel_buffer);
+        self
+    }
+
+    /// The decoder's own `CVPixelBuffer`, if the frame came as one. Holding a clone keeps the frame (and its place in
+    /// the decoder's pool) until it's dropped.
+    pub fn pixel_buffer(
+        &self,
+    ) -> Option<&objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>> {
+        self.pixel_buffer.as_ref()
     }
 
     pub fn owner(&self) -> Arc<dyn std::any::Any + Send + Sync> {
@@ -135,6 +157,7 @@ impl Clone for MacOSGpuSurface {
             format: self.format,
             cpu_fallback: self.cpu_fallback.clone(),
             _owner: Arc::clone(&self._owner),
+            pixel_buffer: self.pixel_buffer.clone(),
         }
     }
 }
@@ -154,6 +177,7 @@ impl std::fmt::Debug for MacOSGpuSurface {
 // SAFETY: The IOSurface pointer is safe to send/sync because:
 // - The underlying CVPixelBuffer is kept alive by Arc<dyn Any + Send + Sync>
 // - IOSurface is thread-safe (Apple's documentation)
+// - The CVPixelBuffer is only retained, released and read: Core Foundation reference counting is thread-safe
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 unsafe impl Send for MacOSGpuSurface {}
 #[cfg(any(target_os = "macos", target_os = "ios"))]

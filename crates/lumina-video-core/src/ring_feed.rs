@@ -2,8 +2,8 @@ use crate::audio::{AudioHandle, AudioSamples};
 use crate::audio_ring_buffer::{RingBufferMetrics, RingBufferProducer};
 use std::time::Duration;
 
-/// A forward jump this big between two decoded blocks (each well under it) is sound the demuxer skipped, as
-/// after a network outage: the clock restarts at the new timestamp instead of counting on from the old one.
+/// A forward jump this big from the end of one decoded block to the start of the next is sound the demuxer
+/// skipped, as after a network outage: the clock restarts at the new timestamp instead of counting on from the old one.
 const SKIPPED_SOUND: Duration = Duration::from_millis(500);
 
 pub struct RingFeed {
@@ -11,7 +11,8 @@ pub struct RingFeed {
     handle: AudioHandle,
     rate: u32,
     awaiting_first: bool,
-    last_pts: Option<Duration>,
+    /// Where the last written block ends.
+    last_end: Option<Duration>,
 }
 
 impl RingFeed {
@@ -21,7 +22,7 @@ impl RingFeed {
             handle,
             rate,
             awaiting_first: true,
-            last_pts: None,
+            last_end: None,
         }
     }
 
@@ -43,21 +44,24 @@ impl RingFeed {
 
     pub fn write(&mut self, samples: &AudioSamples) {
         if self
-            .last_pts
-            .is_some_and(|last| samples.pts > last + SKIPPED_SOUND)
+            .last_end
+            .is_some_and(|end| samples.pts > end + SKIPPED_SOUND)
         {
             tracing::warn!(
                 "Audio jumped from {:?} to {:?}: restarting its clock there",
-                self.last_pts,
+                self.last_end,
                 samples.pts
             );
             self.flush();
         }
-        self.last_pts = Some(samples.pts);
+        self.last_end = Some(samples.pts + block_duration(samples));
         if self.awaiting_first {
             self.awaiting_first = false;
             self.handle
                 .set_audio_format(self.rate, u32::from(samples.channels));
+            // Counted from here in the same step as the new base: the device only resets the count when it reads
+            // the flush, and position() would add everything played on the old clock until then.
+            self.handle.reset_samples_played();
             self.handle.set_audio_base_pts(samples.pts);
         }
         self.producer.write(&samples.data);
@@ -66,7 +70,7 @@ impl RingFeed {
     pub fn flush(&mut self) {
         self.producer.request_flush();
         self.awaiting_first = true;
-        self.last_pts = None;
+        self.last_end = None;
     }
 
     pub fn finish(&self) {
@@ -92,6 +96,17 @@ impl RingFeed {
     pub fn metrics(&self) -> RingBufferMetrics {
         self.producer.metrics()
     }
+}
+
+/// How long `samples` plays at its own rate; zero for a block without a rate or channels.
+fn block_duration(samples: &AudioSamples) -> Duration {
+    let channels = u64::from(samples.channels);
+    let rate = u64::from(samples.sample_rate);
+    if channels == 0 || rate == 0 {
+        return Duration::ZERO;
+    }
+    let frames = samples.data.len() as u64 / channels;
+    Duration::from_nanos(frames.saturating_mul(1_000_000_000) / rate)
 }
 
 #[cfg(test)]
@@ -157,6 +172,38 @@ mod tests {
             got += 1;
         }
         assert_eq!(got, 20);
+    }
+
+    #[test]
+    fn a_skip_restarts_the_count_of_played_sound_with_the_clock() {
+        let mut f = feed();
+        let ms = Duration::from_millis;
+        f.write(&block(ms(1_000), 10));
+        // Forty minutes of sound already played on the old clock.
+        f.handle().add_samples_played(48_000 * 2 * 60 * 40);
+        f.write(&block(ms(2_401_000), 10));
+        assert_eq!(f.handle().audio_base_pts(), Some(ms(2_401_000)));
+        // Without this, position() would read the new base plus forty minutes until the device sees the flush.
+        assert_eq!(f.handle().samples_played(), 0);
+    }
+
+    #[test]
+    fn long_blocks_back_to_back_are_not_a_skip() {
+        let (producer, _consumer) = audio_ring_buffer(RingBufferConfig {
+            capacity_samples: 1 << 18,
+            prefill_samples: 0,
+        });
+        let mut f = RingFeed::new(producer, AudioHandle::new(), 48_000);
+        let ms = Duration::from_millis;
+        // 600 ms blocks, each starting where the last one ends (large PCM packets).
+        for pts in [ms(1_000), ms(1_600), ms(2_200)] {
+            f.write(&block(pts, 28_800));
+        }
+        assert_eq!(f.handle().audio_base_pts(), Some(ms(1_000)));
+        assert_eq!(f.fill_level(), 3 * 28_800 * 2);
+        // A real skip after a long block is still one: 10 s missing after the last block's end.
+        f.write(&block(ms(12_800), 10));
+        assert_eq!(f.handle().audio_base_pts(), Some(ms(12_800)));
     }
 
     #[test]

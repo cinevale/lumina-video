@@ -9,10 +9,11 @@ use std::time::Instant;
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
 use hwmedia::NativeKind;
+pub use hwmedia::OutputPreference;
 use hwmedia::{
     Backend, Chunk, Codec, ConfigInfo, Direction, Event, FlushId, FrameData, Media, NativeFrame,
-    OutputPreference, Packaging, PixelFormat as HwFormat, Plane as HwPlane, SideData, SubmitError,
-    VideoDecoder, VideoDecoderConfig, VideoFrame as HwFrame,
+    Packaging, PixelFormat as HwFormat, Plane as HwPlane, SideData, SubmitError, VideoDecoder,
+    VideoDecoderConfig, VideoFrame as HwFrame,
 };
 
 use crate::media_backend::{
@@ -51,7 +52,7 @@ struct Plan {
     annex_b: AnnexB,
 }
 
-fn plan_for(stream: &StreamInfo) -> Result<Plan, String> {
+fn plan_for(stream: &StreamInfo, output: OutputPreference) -> Result<Plan, String> {
     let kind = Kind::of(&stream.codec)
         .ok_or_else(|| format!("hwmedia route plays H.264 and HEVC, not {}", stream.codec))?;
     let headers = headers_of(kind, &stream.extradata);
@@ -76,7 +77,7 @@ fn plan_for(stream: &StreamInfo) -> Result<Plan, String> {
         } else {
             vec![SideData::ParameterSets(sets)]
         },
-        output: OUTPUT,
+        output,
         allow_not_hardware: false,
         ..Default::default()
     };
@@ -154,6 +155,7 @@ fn map_frame(frame: HwFrame) -> Result<DecodedVideo, MediaError> {
 fn drm_pixel_format(fourcc: u32) -> Option<PixelFormat> {
     match &fourcc.to_le_bytes() {
         b"NV12" => Some(PixelFormat::Nv12),
+        b"P010" => Some(PixelFormat::P010),
         b"YU12" => Some(PixelFormat::Yuv420p),
         b"AR24" | b"XR24" => Some(PixelFormat::Bgra),
         b"AB24" | b"XB24" => Some(PixelFormat::Rgba),
@@ -247,19 +249,33 @@ fn split_contiguous(mut first: HwPlane, height: usize) -> Result<(HwPlane, HwPla
 
 pub struct HwmediaVideoProvider {
     backend: OnceLock<Arc<dyn Backend>>,
+    output: OutputPreference,
 }
 
 impl HwmediaVideoProvider {
     pub fn new() -> Self {
         Self {
             backend: OnceLock::new(),
+            output: OUTPUT,
         }
     }
 
     pub fn with_backend(backend: Arc<dyn Backend>) -> Self {
         let cell = OnceLock::new();
         let _ = cell.set(backend);
-        Self { backend: cell }
+        Self {
+            backend: cell,
+            output: OUTPUT,
+        }
+    }
+
+    /// Asks hwmedia for frames as `output` instead of the platform default (CPU NV12 on Linux).
+    /// `OutputPreference::Native` gives DMABuf frames from VA-API. NVDEC's native frames are CUDA
+    /// memory, which this provider refuses (playback then hands over to software), so on a machine
+    /// with both pin VA-API: `with_backend(Arc::new(hwmedia::VaapiBackend::probe()))`.
+    pub fn with_output(mut self, output: OutputPreference) -> Self {
+        self.output = output;
+        self
     }
 
     fn backend(&self) -> &Arc<dyn Backend> {
@@ -286,11 +302,11 @@ impl VideoDecoderProvider for HwmediaVideoProvider {
     }
 
     fn supports(&self, stream: &StreamInfo) -> Result<(), String> {
-        self.capable(&plan_for(stream)?)
+        self.capable(&plan_for(stream, self.output)?)
     }
 
     fn hardware_label(&self, stream: &StreamInfo) -> Option<String> {
-        let plan = plan_for(stream).ok()?;
+        let plan = plan_for(stream, self.output).ok()?;
         let caps = self.backend().capabilities();
         let entry = caps
             .find(Media::Video, Direction::Decode, plan.config.codec())
@@ -321,7 +337,7 @@ impl VideoDecoderProvider for HwmediaVideoProvider {
         stream: &StreamInfo,
         _options: DecoderOptions,
     ) -> Result<Box<dyn VideoDecode>, MediaError> {
-        let plan = plan_for(stream).map_err(MediaError::Unsupported)?;
+        let plan = plan_for(stream, self.output).map_err(MediaError::Unsupported)?;
         self.capable(&plan).map_err(MediaError::Unsupported)?;
         let decoder = self
             .backend()
@@ -428,5 +444,18 @@ impl VideoDecode for HwmediaVideoDecode {
         self.pending.clear();
         self.flush = None;
         self.draining = false;
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drm_fourccs_map_to_lumina_formats() {
+        let fourcc = |c: &[u8; 4]| u32::from_le_bytes(*c);
+        assert_eq!(drm_pixel_format(fourcc(b"P010")), Some(PixelFormat::P010));
+        assert_eq!(drm_pixel_format(fourcc(b"NV12")), Some(PixelFormat::Nv12));
+        assert_eq!(drm_pixel_format(fourcc(b"P016")), None);
     }
 }

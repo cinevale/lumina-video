@@ -1,0 +1,36 @@
+# `cargo deny check`. Our code is GPL-3.0-only: allow only GPL-3.0-compatible licences that the tree actually uses.
+[graph]
+# Check the Mac and Windows dependencies too, with every feature on.
+targets = ["x86_64-unknown-linux-gnu", "x86_64-apple-darwin", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"]
+# Only the crates the app ships: lumina-video-core (what gpui-video uses) and lumina-video-passthrough. The egui player,
+# demos and mobile/web shells bundle GPL-incompatible parts (OpenSSL via aws-lc-sys, egui's OFL/Ubuntu fonts) and
+# aren't shipped.
+exclude = ["lumina-video", "lumina-video-demo", "lumina-video-android", "lumina-video-ios", "lumina-video-web-demo"]
+all-features = true
+
+[advisories]
+ignore = [
+    # ringbuf double drop when an element's Drop panics. librqbit-utp (via librqbit, feature `torrents`) only stores u8
+    # (`SharedRb<Heap<u8>>`), which has no Drop, and pins ringbuf ^0.4, so the 0.5.2 fix can't be taken.
+    { id = "RUSTSEC-2026-0293", reason = "u8 elements only, no Drop to panic; fix needs ringbuf 0.5" },
+]
+
+[licenses]
+allow = ["GPL-3.0-only", "Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib", "Unicode-3.0", "MPL-2.0"]
+exceptions = [
+    # WTFPL: no conditions at all, GPL-compatible per the FSF; only the FFmpeg bindings use it.
+    { allow = ["WTFPL"], crate = "ffmpeg-next" },
+    { allow = ["WTFPL"], crate = "ffmpeg-sys-next" },
+    # CDLA-Permissive-2.0: only the bundled Mozilla root-certificate data (via hyper-rustls); attribution only.
+    { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" },
+]
+
+[sources]
+# Our forks (lumina-video, gpui, hwmedia, rqbit) are pinned git deps under github.com/cinevale.
+allow-org = { github = ["cinevale"] }
+# GPUI's own git deps (pinned by rev).
+allow-git = [
+    "https://github.com/Veykril/async-task",
+    "https://github.com/zed-industries/font-kit",
+    "https://github.com/zed-industries/xim-rs.git",
+]

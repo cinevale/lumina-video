@@ -112,6 +112,18 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     );
 }
 
+// YUV420p in full range (yuvj420p): no studio-range expansion of Y or chroma
+@fragment
+fn fs_main_full(in: VertexOutput) -> @location(0) vec4<f32> {
+    let y = textureSample(y_texture, tex_sampler, in.tex_coord).r;
+    let u = textureSample(u_texture, tex_sampler, in.tex_coord).r - 0.5;
+    let v = textureSample(v_texture, tex_sampler, in.tex_coord).r - 0.5;
+    let r = y + 1.5748 * v;
+    let g = y - 0.1873 * u - 0.4681 * v;
+    let b = y + 1.8556 * u;
+    return vec4<f32>(clamp(r, 0.0, 1.0), clamp(g, 0.0, 1.0), clamp(b, 0.0, 1.0), 1.0);
+}
+
 // Alternative fragment shader for NV12 format (Y + interleaved UV)
 // In NV12, U and V are packed together: UVUVUV...
 // This requires a different texture setup where the UV texture has 2 channels

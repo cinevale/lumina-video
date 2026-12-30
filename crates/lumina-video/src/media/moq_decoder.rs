@@ -1791,6 +1791,7 @@ impl MoqDecoder {
         let uv_size = (width / 2) * (height / 2);
 
         let cpu_frame = CpuFrame {
+            full_range: false,
             format: PixelFormat::Yuv420p,
             width: metadata.width,
             height: metadata.height,

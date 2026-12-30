@@ -737,7 +737,10 @@ unsafe impl Send for FfmpegVideoDecode {}
 impl FfmpegVideoDecode {
     fn convert(&mut self, frame: &ffmpeg::frame::Video) -> Result<CpuFrame, MediaError> {
         match frame.format() {
-            ffmpeg::format::Pixel::YUV420P => Ok(copy_planes(frame, PixelFormat::Yuv420p, 3)),
+            // yuvj420p is yuv420p in full range; copy_planes carries the range on the frame.
+            ffmpeg::format::Pixel::YUV420P | ffmpeg::format::Pixel::YUVJ420P => {
+                Ok(copy_planes(frame, PixelFormat::Yuv420p, 3))
+            }
             ffmpeg::format::Pixel::NV12 => Ok(copy_planes(frame, PixelFormat::Nv12, 2)),
             ffmpeg::format::Pixel::YUV420P10LE => Ok(copy_planes(frame, PixelFormat::Yuv420p10, 3)),
             ffmpeg::format::Pixel::P010LE => Ok(copy_planes(frame, PixelFormat::P010, 2)),
@@ -801,7 +804,10 @@ fn copy_planes(frame: &ffmpeg::frame::Video, format: PixelFormat, planes: usize)
             }
         })
         .collect();
-    CpuFrame::new(format, frame.width(), frame.height(), planes)
+    CpuFrame {
+        full_range: frame.color_range() == ffmpeg::color::Range::JPEG,
+        ..CpuFrame::new(format, frame.width(), frame.height(), planes)
+    }
 }
 
 impl VideoDecode for FfmpegVideoDecode {

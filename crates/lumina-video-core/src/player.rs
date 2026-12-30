@@ -228,6 +228,9 @@ impl CorePlayer {
 
     /// A player whose video decoder, demuxer, audio and subtitles come from `providers` instead of
     /// `default_providers()`. Audio plays as with [`new`](Self::new).
+    ///
+    /// The video decoder uses `providers` on Linux and macOS only: on Windows it opens Media Foundation or FFmpeg
+    /// itself (the audio thread still uses them there).
     pub fn with_providers(
         url: impl Into<String>,
         providers: Arc<crate::media_backend::MediaProviders>,

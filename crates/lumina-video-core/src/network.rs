@@ -53,8 +53,10 @@ where
 
     #[cfg(not(target_os = "android"))]
     let https = {
+        // ring by name, not the process default: when another crate in the build enables rustls' aws-lc-rs too,
+        // rustls can't pick a default and `with_native_roots` panics.
         let builder = HttpsConnectorBuilder::new()
-            .with_native_roots()
+            .with_provider_and_native_roots(rustls::crypto::ring::default_provider())
             .map_err(|err| {
                 tracing::error!("Failed to load native root certificates: {err}");
                 HyperHttpError::TlsConfig
@@ -188,8 +190,10 @@ async fn http_get(
 
     #[cfg(not(target_os = "android"))]
     let https = {
+        // ring by name, not the process default: when another crate in the build enables rustls' aws-lc-rs too,
+        // rustls can't pick a default and `with_native_roots` panics.
         let builder = HttpsConnectorBuilder::new()
-            .with_native_roots()
+            .with_provider_and_native_roots(rustls::crypto::ring::default_provider())
             .map_err(|err| {
                 tracing::error!("Failed to load native root certificates: {err}");
                 HyperHttpError::TlsConfig

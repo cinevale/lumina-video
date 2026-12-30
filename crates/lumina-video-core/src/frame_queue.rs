@@ -462,14 +462,12 @@ impl Drop for DecodeThread {
 }
 
 /// Result of processing a decode command.
-#[allow(dead_code)] // Seeking variant only used with ffmpeg feature
 enum CommandResult {
     /// Continue processing, optionally updating playing state
     Continue(Option<bool>),
     /// Stop the decode loop
     Stop,
-    /// Seek in progress - keep playing but tolerate empty decodes
-    #[allow(dead_code)]
+    /// The decoder seeked: decode again, even after the end of the stream
     Seeking,
 }
 
@@ -503,6 +501,7 @@ fn process_decode_command<D: VideoDecoderBackend>(
                 // when loop_playback tries to seek on live streams
             } else {
                 frame_queue.clear_eos();
+                return CommandResult::Seeking;
             }
         }
         DecodeCommand::SetMuted(muted) => {
@@ -554,6 +553,8 @@ fn decode_loop<D: VideoDecoderBackend>(
     accepted_speed: Arc<AtomicU32>,
 ) {
     let mut playing = false;
+    // The decoder reached the end while playing: wait for a seek or play, still playing for everyone else.
+    let mut ended = false;
     let mut last_metadata_check = std::time::Instant::now();
     let mut last_position_update = std::time::Instant::now();
 
@@ -693,8 +694,11 @@ fn decode_loop<D: VideoDecoderBackend>(
         while let Ok(cmd) = command_rx.try_recv() {
             match process_decode_command(cmd, &mut decoder, &frame_queue, &accepted_speed) {
                 CommandResult::Stop => return,
-                CommandResult::Continue(Some(new_playing)) => playing = new_playing,
-                CommandResult::Continue(None) | CommandResult::Seeking => {}
+                CommandResult::Continue(Some(new_playing)) => {
+                    (playing, ended) = (new_playing, false)
+                }
+                CommandResult::Seeking => ended = false,
+                CommandResult::Continue(None) => {}
             }
         }
 
@@ -729,8 +733,8 @@ fn decode_loop<D: VideoDecoderBackend>(
             }
         }
 
-        // When paused, wait for commands
-        if !playing {
+        // When paused or at the end, wait for commands
+        if !playing || ended {
             tracing::info!("decode_loop: PAUSED branch (playing=false), waiting on recv_timeout");
             let cmd = match command_rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(cmd) => cmd,
@@ -738,8 +742,11 @@ fn decode_loop<D: VideoDecoderBackend>(
             };
             match process_decode_command(cmd, &mut decoder, &frame_queue, &accepted_speed) {
                 CommandResult::Stop => return,
-                CommandResult::Continue(Some(new_playing)) => playing = new_playing,
-                CommandResult::Continue(None) | CommandResult::Seeking => {}
+                CommandResult::Continue(Some(new_playing)) => {
+                    (playing, ended) = (new_playing, false)
+                }
+                CommandResult::Seeking => ended = false,
+                CommandResult::Continue(None) => {}
             }
             continue;
         }
@@ -759,7 +766,8 @@ fn decode_loop<D: VideoDecoderBackend>(
             Ok(Some(frame)) => frame,
             Ok(None) if decoder.is_eof() => {
                 frame_queue.set_eos();
-                playing = false;
+                // Not `playing = false`: a seek from here (Seek leaves play state alone) must decode again.
+                ended = true;
                 tracing::debug!("End of stream confirmed by decoder");
                 continue;
             }
@@ -3342,6 +3350,90 @@ impl Default for FrameScheduler {
 
 #[cfg(test)]
 mod tests {
+    /// Regression: the decode loop treated the end of the stream as a pause, and a seek doesn't change play state,
+    /// so a seek made after the decoder had reached the end (the last frames still showing) decoded nothing and
+    /// the player sat in Buffering for good.
+    #[test]
+    fn a_seek_after_the_end_of_the_stream_decodes_again() {
+        use super::*;
+        use crate::video::{CpuFrame, DecodedFrame, PixelFormat, Plane, VideoError, VideoMetadata};
+
+        const FRAME: Duration = Duration::from_millis(40);
+        struct Clip {
+            next: u32,
+            frames: u32,
+            metadata: VideoMetadata,
+        }
+        impl VideoDecoderBackend for Clip {
+            fn open(_url: &str) -> Result<Self, VideoError> {
+                Err(VideoError::Generic("not opened by URL".into()))
+            }
+            fn decode_next(&mut self) -> Result<Option<VideoFrame>, VideoError> {
+                if self.next >= self.frames {
+                    return Ok(None);
+                }
+                self.next += 1;
+                let plane = Plane {
+                    data: vec![128; 100],
+                    stride: 10,
+                };
+                let cpu = CpuFrame::new(PixelFormat::Yuv420p, 10, 10, vec![plane]);
+                Ok(Some(VideoFrame::new(
+                    FRAME * (self.next - 1),
+                    DecodedFrame::Cpu(cpu),
+                )))
+            }
+            fn seek(&mut self, position: Duration) -> Result<(), VideoError> {
+                self.next =
+                    u32::try_from(position.as_millis() / FRAME.as_millis()).unwrap_or(u32::MAX);
+                Ok(())
+            }
+            fn is_eof(&self) -> bool {
+                self.next >= self.frames
+            }
+            fn metadata(&self) -> &VideoMetadata {
+                &self.metadata
+            }
+        }
+
+        let clip = Clip {
+            next: 0,
+            frames: 10,
+            metadata: VideoMetadata {
+                width: 10,
+                height: 10,
+                duration: Some(FRAME * 10),
+                frame_rate: 25.0,
+                codec: "fake".into(),
+                pixel_aspect_ratio: 1.0,
+                start_time: None,
+            },
+        };
+        let queue = Arc::new(FrameQueue::new(64));
+        let thread = DecodeThread::new(clip, Arc::clone(&queue));
+        thread.play();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !queue.is_eos() {
+            assert!(std::time::Instant::now() < deadline, "the clip never ended");
+            queue.pop_blocking(Duration::from_millis(50));
+        }
+        thread.seek(FRAME * 5);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(
+                !left.is_zero(),
+                "no frame after seeking from the end of the stream"
+            );
+            if queue
+                .pop_blocking(left)
+                .is_some_and(|frame| frame.pts == FRAME * 5)
+            {
+                break;
+            }
+        }
+    }
+
     #[cfg(all(
         feature = "ffmpeg",
         any(

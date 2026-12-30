@@ -30,8 +30,13 @@ use crate::video::{DmaBufPlane, LinuxGpuSurface};
 const POLL_IDLE: Duration = Duration::from_micros(200);
 #[cfg(not(target_arch = "wasm32"))]
 const STALL_LIMIT: Duration = Duration::from_secs(5);
+/// Packets kept here once the decoder reports its queue full, before `receive` waits for output instead of asking
+/// for more. Past this, every packet still counts towards the decoder's "no frame after N packets" silence check
+/// (`media_decoder.rs`, `HARDWARE_MAX_PACKETS_WITHOUT_OUTPUT` = 48) while the decoder can't take it: with
+/// VideoToolbox, which takes 16 (`QUEUE_DEPTH`) and decodes asynchronously, 32 here reached exactly 48 before its
+/// first frame came back, so every clip longer than that fell back to software.
 #[cfg(not(target_arch = "wasm32"))]
-const PENDING_LIMIT: usize = 32;
+const PENDING_LIMIT: usize = 1;
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 const OUTPUT: OutputPreference = OutputPreference::Native;

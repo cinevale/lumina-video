@@ -17,7 +17,7 @@ use hwmedia::{
 };
 
 use crate::media_backend::{
-    ticks_to_duration, DecodedVideo, DecoderOptions, MediaError, Packet, RawCodec, RawVideoDecoder,
+    ticks_to_us, DecodedVideo, DecoderOptions, MediaError, Packet, RawCodec, RawVideoDecoder,
     RawVideoSpec, Receive, StreamInfo, VideoDecode, VideoDecoderProvider,
 };
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -366,8 +366,8 @@ struct HwmediaVideoDecode {
 impl HwmediaVideoDecode {
     fn chunk_of(&self, packet: &Packet) -> Result<Chunk, MediaError> {
         let ticks = packet.pts.or(packet.dts).unwrap_or(0);
-        let pts_us = ticks_to_duration(ticks, self.time_base)
-            .map_or(0, |d| d.as_micros().min(i64::MAX as u128) as i64);
+        // Signed: frames before the start (an edit list's lead-in) keep their negative time, so `receive` drops them.
+        let pts_us = ticks_to_us(ticks, self.time_base).unwrap_or(0);
         let (data, key) = self
             .annex_b
             .access_unit(packet.bytes(), packet.keyframe)
@@ -416,6 +416,9 @@ impl VideoDecode for HwmediaVideoDecode {
         loop {
             self.pump()?;
             match self.decoder.poll() {
+                // Decoded only as a reference for later frames; FFmpeg drops these too (its packets are marked
+                // discard).
+                Some(Event::Output(frame)) if frame.pts_us < 0 => {}
                 Some(Event::Output(frame)) => return Ok(Receive::Item(map_frame(frame)?)),
                 Some(Event::Flushed(id)) if Some(id) == self.flush => return Ok(Receive::Finished),
                 Some(Event::Error(e)) => return Err(MediaError::Decode(format!("hwmedia: {e}"))),

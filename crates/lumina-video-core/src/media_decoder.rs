@@ -796,7 +796,9 @@ impl MediaVideoDecoder {
         HARDWARE_MAX_PACKETS_WITHOUT_OUTPUT.max(self.key_interval_packets.saturating_mul(2))
     }
 
-    fn note_packet_sent(&mut self, keyframe: bool) -> Result<(), VideoError> {
+    /// `lead_in`: the packet is before the stream's start (negative time, an edit list's lead-in); it's decoded as a
+    /// reference only and no frame comes of it, so it doesn't count as hardware silence.
+    fn note_packet_sent(&mut self, keyframe: bool, lead_in: bool) -> Result<(), VideoError> {
         if self.path.is_software() {
             return Ok(());
         }
@@ -809,7 +811,7 @@ impl MediaVideoDecoder {
         } else {
             self.packets_since_key = self.packets_since_key.saturating_add(1);
         }
-        if !self.key_seen {
+        if !self.key_seen || lead_in {
             return Ok(());
         }
         self.hardware_silent_packets += 1;
@@ -892,7 +894,7 @@ impl MediaVideoDecoder {
                             if let Err(e) = self.decoder.send(&p) {
                                 tracing::debug!("video packet rejected: {e}");
                             }
-                            self.note_packet_sent(p.keyframe)?;
+                            self.note_packet_sent(p.keyframe, p.pts.is_some_and(|t| t < 0))?;
                         }
                         Some(p) => self.subtitle_packet(&p),
                         None => {
@@ -2069,6 +2071,23 @@ mod tests {
         let pts = pull_pts(&mut decoder, 5);
         assert!(pts.windows(2).all(|w| w[1] > w[0]), "{pts:?}");
         assert!(!decoder.decode_path().is_software());
+    }
+
+    #[test]
+    fn a_lead_in_before_the_start_is_not_hardware_silence() {
+        let mut decoder =
+            MediaVideoDecoder::open("fake://vod", flaky_providers(None, None)).expect("open");
+        assert!(!decoder.decode_path().is_software());
+        decoder.note_packet_sent(true, true).expect("key frame");
+        for _ in 0..3 * HARDWARE_MAX_PACKETS_WITHOUT_OUTPUT {
+            decoder.note_packet_sent(false, true).expect("lead-in");
+        }
+        assert_eq!(decoder.hardware_silent_packets, 0);
+        assert!(!decoder.decode_path().is_software());
+        for _ in 0..HARDWARE_MAX_PACKETS_WITHOUT_OUTPUT {
+            decoder.note_packet_sent(false, false).expect("hand over");
+        }
+        assert!(decoder.decode_path().is_software());
     }
 
     #[test]

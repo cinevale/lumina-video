@@ -245,3 +245,45 @@ fn decoded_counter_and_checksum_match_on_hardware_and_lavapipe() {
         }
     }
 }
+
+/// Regression: the frames of an edit list's lead-in (before the stream's start, negative timestamps, which FFmpeg
+/// decodes only as references) were shown by the hardware path at time 0, ahead of the first real frame. The fixture
+/// is `counter_h264.mkv` cut at 0.3 s by stream copy (`ffmpeg -ss 0.3 -i counter_h264.mkv -c copy -map 0:v`), so
+/// its first 9 frames are lead-in.
+#[test]
+fn hardware_skips_the_lead_in_like_software() {
+    if !hardware_h264_hevc() {
+        eprintln!("no hardware H.264 and HEVC decode here, skipping");
+        return;
+    }
+    let decode = |software: bool| {
+        let mut dec = MediaVideoDecoder::open_with(
+            &fixture("counter_h264_lead_in.mp4"),
+            providers(),
+            software,
+        )
+        .expect("open");
+        let path = dec.decode_path().path;
+        let mut frames = Vec::new();
+        while let Some(frame) = dec.decode_next().expect("decode") {
+            let DecodedFrame::Cpu(cpu) = &frame.frame else {
+                panic!("expected a CPU frame");
+            };
+            let y = &cpu.planes[0];
+            let counter = counter_from_luma(|x, yy| y.data[yy as usize * y.stride + x as usize]);
+            frames.push((frame.pts.as_millis(), counter));
+        }
+        (path, frames)
+    };
+    let (hardware_path, hardware) = decode(false);
+    assert!(
+        matches!(hardware_path, DecodePath::Hardware { .. }),
+        "{hardware_path:?}"
+    );
+    let (software_path, software) = decode(true);
+    assert_eq!(software_path, DecodePath::Software);
+    let first: Vec<_> = software.iter().take(2).collect();
+    assert_eq!(first, [&(0, 9), &(33, 10)], "FFmpeg's own decode");
+    assert_eq!(software.len(), FRAMES - 9);
+    assert_eq!(hardware, software);
+}

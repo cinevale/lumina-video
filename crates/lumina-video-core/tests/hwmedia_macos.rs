@@ -1,5 +1,7 @@
 #![cfg(all(target_os = "macos", feature = "hwmedia", feature = "ffmpeg"))]
 
+mod common;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -158,4 +160,49 @@ fn videotoolbox_frames_reach_wgpu_through_the_iosurface_without_a_cpu_copy() {
             "{name} counter from pixels"
         );
     }
+}
+
+/// VideoToolbox decodes asynchronously and takes 16 packets before it reports its queue full. A clip longer than the
+/// decoder's silence check (48 packets without a frame) must stay in hardware: the provider waits for output once
+/// the queue is full instead of piling up packets that count as silence while no frame has had time to come back.
+#[test]
+fn a_clip_longer_than_the_silence_check_stays_on_videotoolbox() {
+    if !common::ffmpeg_available() {
+        common::fixture_failed("ffmpeg with libx264 is missing");
+        return;
+    }
+    let dir = common::scratch_dir("vt-long");
+    let path = dir.join("long.mp4");
+    // 120 frames with B-frames, 2.5 times the silence check.
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-nostdin", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("testsrc2=size=640x360:rate=30:duration=4")
+        .args([
+            "-c:v", "libx264", "-preset", "veryfast", "-bf", "2", "-pix_fmt", "yuv420p",
+        ])
+        .arg(&path)
+        .status()
+        .is_ok_and(|status| status.success());
+    if !made {
+        common::fixture_failed("the long test clip could not be made with ffmpeg");
+        return;
+    }
+    let providers = Arc::new(default_providers().expect("providers"));
+    let mut dec =
+        MediaVideoDecoder::open(path.to_str().expect("utf-8 path"), providers).expect("open");
+    let mut frames = 0;
+    while let Some(frame) = dec.decode_next().expect("decode") {
+        assert!(
+            matches!(frame.frame, DecodedFrame::MacOS(_)),
+            "frame {frames} wasn't a VideoToolbox frame: {:?}",
+            dec.decode_path()
+        );
+        frames += 1;
+    }
+    assert_eq!(frames, 120, "{:?}", dec.decode_path());
+    assert!(
+        matches!(&dec.decode_path().path, DecodePath::Hardware { backend } if backend == "hwmedia:apple"),
+        "{:?}",
+        dec.decode_path()
+    );
 }

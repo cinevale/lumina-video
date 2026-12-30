@@ -823,6 +823,17 @@ impl CorePlayer {
         frame
     }
 
+    /// Like [`Self::poll_new_frame`], for a repaint that reaches the screen at `target` (e.g. GPUI's
+    /// `Window::next_frame_target`): returns the frame due then rather than now. With sound that is the audio clock
+    /// projected forward, `audio position + (target - now) × speed`; a `target` in the past means now, and a paused
+    /// clock stays where it is.
+    pub fn poll_new_frame_at(&mut self, target: std::time::Instant) -> Option<Arc<VideoFrame>> {
+        self.sync_speed();
+        let frame = self.scheduler.next_new_frame_at(&self.frame_queue, target);
+        self.track_position(frame.as_deref());
+        frame
+    }
+
     fn track_position(&mut self, frame: Option<&VideoFrame>) {
         if let Some(f) = frame {
             match self.state {

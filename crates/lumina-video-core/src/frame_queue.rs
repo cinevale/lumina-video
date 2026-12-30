@@ -1693,6 +1693,8 @@ pub struct FrameScheduler {
     /// A gap > RENDERING_GAP_THRESHOLD indicates the app was backgrounded.
     last_get_next_frame_time: Option<std::time::Instant>,
     rate: f32,
+    /// Wall time from now until the frame being chosen reaches the screen (`next_new_frame_at`).
+    lookahead: Duration,
 }
 
 impl FrameScheduler {
@@ -1746,6 +1748,7 @@ impl FrameScheduler {
             deferred_epoch_pts: None,
             last_get_next_frame_time: None,
             rate: 1.0,
+            lookahead: Duration::ZERO,
         }
     }
 
@@ -1945,7 +1948,7 @@ impl FrameScheduler {
         // MoQ live uses wall-clock for frame pacing to avoid late-bind discontinuity.
         // While the sound waits for the picture, the picture runs on its own clock.
         if !self.use_audio_as_sync_master || self.held_sound.is_some() {
-            return wall_clock_pos;
+            return self.projected(wall_clock_pos);
         }
 
         // Try to use audio as master clock
@@ -1957,7 +1960,7 @@ impl FrameScheduler {
                     // Once audio has started, always use it as master clock.
                     // Don't fall back to wall-clock even if audio is behind -
                     // video should slow down to match audio, not race ahead.
-                    return audio_pos;
+                    return self.projected(audio_pos);
                 } else {
                     // Audio available but not started yet (position == 0).
                     // Return playback_start_position to hold video at first frame
@@ -1982,7 +1985,16 @@ impl FrameScheduler {
         }
 
         // Fallback to wall-clock position
-        wall_clock_pos
+        self.projected(wall_clock_pos)
+    }
+
+    /// `pos` (the clock now) moved on by `lookahead` at the playback rate, while the clock runs: where it will
+    /// be when the frame chosen now reaches the screen.
+    fn projected(&self, pos: Duration) -> Duration {
+        if self.playback_start_time.is_none() || self.is_stalled() {
+            return pos;
+        }
+        pos.saturating_add(self.scaled(self.lookahead))
     }
 
     /// Starts or resumes playback.
@@ -3340,6 +3352,20 @@ impl FrameScheduler {
         self.delivered_serial = self.frame_serial;
         Some(frame)
     }
+
+    /// Like [`Self::next_new_frame`], for a frame that reaches the screen at `target` (the next vsync): picks the
+    /// frame due then by the playback clock (the audio clock when there's sound) projected forward at the playback
+    /// rate. A `target` already past means now; a paused or stalled clock isn't projected.
+    pub fn next_new_frame_at(
+        &mut self,
+        queue: &FrameQueue,
+        target: std::time::Instant,
+    ) -> Option<Arc<VideoFrame>> {
+        self.lookahead = target.saturating_duration_since(std::time::Instant::now());
+        let frame = self.next_new_frame(queue);
+        self.lookahead = Duration::ZERO;
+        frame
+    }
 }
 
 impl Default for FrameScheduler {
@@ -4010,6 +4036,153 @@ mod tests {
             worst = worst.max(shown.abs_diff(audio));
         }
         assert!(worst <= STEP, "worst offset {worst:?}");
+    }
+
+    /// The frame due at media position `pos` for frames every `STEP` from 0: the nearest one, from the media
+    /// timestamps alone.
+    fn due_at(pos: Duration) -> Duration {
+        STEP * ((pos + STEP / 2).as_micros() / STEP.as_micros()) as u32
+    }
+
+    impl Rig {
+        /// Shows the first frame, then plays the sound to 10 ms past a frame (clear of the half-frame boundaries).
+        fn playing(rate: f32) -> Rig {
+            let mut rig = Rig::new(Duration::ZERO, Duration::ZERO);
+            assert!(rig.scheduler.set_rate(rate));
+            rig.decode(200);
+            assert_eq!(rig.present(), Some(Duration::ZERO));
+            rig.play_audio(10 * MS);
+            rig
+        }
+
+        /// One poll for a frame shown `lookahead` from now.
+        fn present_in(&mut self, lookahead: Duration) -> Option<Duration> {
+            self.scheduler.lookahead = lookahead;
+            let frame = self.scheduler.next_new_frame(&self.queue).map(|f| f.pts);
+            self.scheduler.lookahead = Duration::ZERO;
+            frame
+        }
+
+        /// The scheduler hands out at most one new frame per poll: polls at one instant until nothing is new and
+        /// returns the frame then shown.
+        fn catch_up_in(&mut self, lookahead: Duration) -> Option<Duration> {
+            let mut shown = None;
+            for _ in 0..self.queue.len() + 1 {
+                match self.present_in(lookahead) {
+                    Some(pts) => shown = Some(pts),
+                    None => return shown.or(self.scheduler.current_frame().map(|f| f.pts)),
+                }
+            }
+            panic!("still handing out new frames after the whole queue");
+        }
+    }
+
+    #[test]
+    fn each_vsync_gets_the_frame_due_then_by_the_audio_clock() {
+        // A 60 Hz display polling one vsync ahead, sound played between polls as the device would.
+        let vsync = Duration::from_micros(16_667);
+        for rate in [1.0f32, 0.5, 2.0] {
+            let mut rig = Rig::playing(rate);
+            // Playing already started 10 ms in, which a single poll can't make up.
+            rig.catch_up_in(vsync);
+            let mut ahead = 0;
+            for _ in 0..120 {
+                rig.play_audio(vsync.mul_f32(rate));
+                let audio = rig.audio.position_for_sync();
+                let due = due_at(audio + vsync.mul_f32(rate));
+                rig.present_in(vsync);
+                let shown = rig.scheduler.current_frame().map(|f| f.pts);
+                assert_eq!(shown, Some(due), "speed {rate}, sound at {audio:?}");
+                ahead += usize::from(due != due_at(audio));
+            }
+            // The lead covers vsync × speed of each 40 ms frame (21-83%): at least half that share of the choices
+            // must differ from the frame due now, or this test proves nothing.
+            let share = vsync.mul_f32(rate).as_secs_f64() / STEP.as_secs_f64();
+            assert!(
+                ahead as f64 >= 120.0 * share / 2.0,
+                "speed {rate}: the lead changed only {ahead} of 120 choices"
+            );
+        }
+    }
+
+    #[test]
+    fn a_frame_for_a_later_target_is_the_one_due_then_by_the_audio_clock() {
+        for lead in [25 * MS, 105 * MS, 1_005 * MS] {
+            let mut rig = Rig::playing(1.0);
+            for _ in 0..20 {
+                let audio = rig.audio.position_for_sync();
+                let shown = rig.catch_up_in(lead);
+                assert_eq!(
+                    shown,
+                    Some(due_at(audio + lead)),
+                    "lead {lead:?}, sound at {audio:?}"
+                );
+                assert_ne!(shown, Some(due_at(audio)), "the frame due now, not then");
+                rig.play_audio(STEP);
+            }
+        }
+    }
+
+    #[test]
+    fn the_lookahead_runs_at_the_playback_speed() {
+        let lead = 60 * MS;
+        for rate in [0.5f32, 2.0] {
+            let mut rig = Rig::playing(rate);
+            for _ in 0..10 {
+                let audio = rig.audio.position_for_sync();
+                let shown = rig.catch_up_in(lead);
+                assert_eq!(
+                    shown,
+                    Some(due_at(audio + lead.mul_f32(rate))),
+                    "speed {rate}, sound at {audio:?}"
+                );
+                assert_ne!(shown, Some(due_at(audio + lead)), "speed {rate} ignored");
+                rig.play_audio(STEP * 4);
+            }
+        }
+    }
+
+    #[test]
+    fn a_paused_clock_is_not_projected() {
+        let mut rig = Rig::playing(1.0);
+        rig.play_audio(STEP * 10);
+        let audio = rig.audio.position_for_sync();
+        rig.scheduler.pause();
+        assert_eq!(rig.catch_up_in(105 * MS), Some(due_at(audio)));
+        assert_eq!(rig.present_in(105 * MS), None, "nothing new while paused");
+    }
+
+    #[test]
+    fn a_target_in_the_past_is_now_and_one_ahead_is_projected() {
+        let mut rig = Rig::playing(1.0);
+        rig.play_audio(STEP);
+        let audio = rig.audio.position_for_sync();
+        let now = std::time::Instant::now();
+        let past = now.checked_sub(Duration::from_secs(1)).unwrap_or(now);
+        let shown = rig
+            .scheduler
+            .next_new_frame_at(&rig.queue, past)
+            .map(|f| f.pts);
+        assert_eq!(shown, Some(due_at(audio)));
+        assert_eq!(
+            rig.scheduler
+                .next_new_frame_at(&rig.queue, past)
+                .map(|f| f.pts),
+            None
+        );
+        // 70 ms ahead puts the projection 20 ms from either half-frame boundary: room for the time these calls take.
+        let lead = 70 * MS;
+        let target = std::time::Instant::now() + lead;
+        let mut shown = None;
+        while let Some(frame) = rig.scheduler.next_new_frame_at(&rig.queue, target) {
+            shown = Some(frame.pts);
+        }
+        assert_eq!(shown, Some(due_at(audio + lead)));
+        assert_eq!(
+            rig.scheduler.lookahead,
+            Duration::ZERO,
+            "the lookahead is per call"
+        );
     }
 
     impl Rig {

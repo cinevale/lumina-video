@@ -382,6 +382,64 @@ impl DemuxerProvider for FfmpegDemuxerProvider {
     }
 }
 
+/// The bytes a [`ByteSourceDemuxerProvider`] hands to FFmpeg. A read may block until data arrives; whoever owns
+/// the source must be able to end such a read (return an error) before dropping the player, whose threads are
+/// joined on drop.
+pub trait ByteSource: std::io::Read + std::io::Seek + Send {}
+
+impl<T: std::io::Read + std::io::Seek + Send> ByteSource for T {}
+
+type OpenSource = dyn Fn(&str) -> std::io::Result<Box<dyn ByteSource>> + Send + Sync;
+
+/// A demuxer over bytes from Rust instead of a URL FFmpeg opens itself (a torrent file being downloaded, say):
+/// FFmpeg reads and seeks them through custom I/O (`AVIOContext`), so packets and streams are the same as the
+/// [`FfmpegDemuxerProvider`]'s and every FFmpeg decoder takes them.
+pub struct ByteSourceDemuxerProvider {
+    open: Box<OpenSource>,
+}
+
+impl ByteSourceDemuxerProvider {
+    /// `open` is called with the player's URL for every open (video, audio, and each reopen) and returns a fresh
+    /// source positioned anywhere: FFmpeg seeks it before reading.
+    pub fn new(
+        open: impl Fn(&str) -> std::io::Result<Box<dyn ByteSource>> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            open: Box::new(open),
+        }
+    }
+}
+
+impl DemuxerProvider for ByteSourceDemuxerProvider {
+    fn name(&self) -> &str {
+        "ffmpeg byte source"
+    }
+
+    fn open(&self, url: &str) -> Result<Box<dyn Demuxer>, MediaError> {
+        self.open_cancellable(url, Arc::new(AtomicBool::new(false)))
+    }
+
+    fn open_cancellable(
+        &self,
+        url: &str,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Box<dyn Demuxer>, MediaError> {
+        init()?;
+        let failed =
+            |e: &dyn std::fmt::Display| MediaError::Open(format!("Failed to open {url}: {e}"));
+        let source = (self.open)(url).map_err(|e| failed(&e))?;
+        let io =
+            ffmpeg::format::context::StreamIo::from_read_seek(source).map_err(|e| failed(&e))?;
+        // The cancel flag is checked before every read and seek of the source, not during one.
+        let input = ffmpeg::format::input_from_stream_with_interrupt(io, None, None, move || {
+            cancel.load(Ordering::Acquire)
+        })
+        .map_err(|e| failed(&e))?;
+        let info = container_info(&input);
+        Ok(Box::new(FfmpegDemuxer { input, info }))
+    }
+}
+
 struct FfmpegDemuxer {
     input: ffmpeg::format::context::Input,
     info: ContainerInfo,

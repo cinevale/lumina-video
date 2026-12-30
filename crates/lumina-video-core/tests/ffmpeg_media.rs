@@ -46,6 +46,10 @@ fn software_decode_yields_planar_frames_from_zero() {
     assert_eq!(first.pts, Duration::ZERO);
     let cpu = first.frame.as_cpu().unwrap();
     assert_eq!(cpu.format, PixelFormat::Yuv420p);
+    assert!(
+        !cpu.full_range,
+        "a studio range stream was flagged full range"
+    );
     assert_eq!(cpu.planes.len(), 3);
     assert_eq!(cpu.planes[0].data.len(), 320 * 240);
     let mut count = 1;
@@ -100,7 +104,7 @@ fn an_audio_layout_the_decoder_cannot_produce_is_rounded_down_at_open() {
 }
 
 #[test]
-fn full_range_video_is_not_decoded_as_limited_range() {
+fn full_range_h264_arrives_as_full_range_i420_equal_to_ffmpeg() {
     if !common::ffmpeg_available() {
         return;
     }
@@ -109,16 +113,9 @@ fn full_range_video_is_not_decoded_as_limited_range() {
     let mkv = dir.join("full.mkv");
     let status = std::process::Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-y"])
-        .args(["-f", "lavfi", "-i", "color=c=white:s=64x64:r=10:d=1"])
-        .args([
-            "-vf",
-            "format=yuvj420p",
-            "-c:v",
-            "libx264",
-            "-pix_fmt",
-            "yuvj420p",
-        ])
-        .args(["-color_range", "pc"])
+        .args(["-f", "lavfi", "-i", "testsrc2=s=66x38:r=10:d=1"])
+        .args(["-vf", "format=yuvj420p", "-c:v", "libx264"])
+        .args(["-pix_fmt", "yuvj420p", "-color_range", "pc"])
         .arg(&mkv)
         .status()
         .expect("run ffmpeg");
@@ -126,19 +123,37 @@ fn full_range_video_is_not_decoded_as_limited_range() {
         status.success(),
         "ffmpeg could not make the full range fixture"
     );
+    let reference = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-i"])
+        .arg(&mkv)
+        .args(["-f", "rawvideo", "-pix_fmt", "yuvj420p", "-"])
+        .output()
+        .expect("run ffmpeg");
+    assert!(reference.status.success(), "ffmpeg could not decode it");
+    let frame_bytes = 66 * 38 + 2 * 33 * 19;
+    assert_eq!(reference.stdout.len(), 10 * frame_bytes);
+
     let mut d = open(&mkv);
-    let frame = d.decode_next().unwrap().unwrap();
-    let cpu = frame.frame.as_cpu().unwrap();
-    match cpu.format {
-        PixelFormat::Rgba => {
-            let p = &cpu.planes[0].data;
-            assert!(p[0] >= 254 && p[1] >= 254 && p[2] >= 254, "{:?}", &p[..4]);
-        }
-        PixelFormat::Yuv420p => panic!(
-            "full range video was handed over as limited range Yuv420p, so white would render as 235 and shadows would clip"
-        ),
-        other => panic!("unexpected format {other:?}"),
+    assert_eq!(
+        d.colour().expect("video stream").range,
+        lumina_video_core::colour::Range::Full
+    );
+    let mut count = 0;
+    while let Some(frame) = d.decode_next().unwrap() {
+        let cpu = frame.frame.as_cpu().unwrap();
+        assert_eq!(
+            cpu.format,
+            PixelFormat::Yuv420p,
+            "yuvj420p must not take the RGBA detour"
+        );
+        assert!(cpu.full_range, "frame {count} lost its full range flag");
+        let got: Vec<u8> = cpu.planes.iter().flat_map(|p| p.data.clone()).collect();
+        let want = &reference.stdout[count * frame_bytes..(count + 1) * frame_bytes];
+        assert!(got == want, "frame {count} differs from FFmpeg's decode");
+        count += 1;
     }
+    assert_eq!(count, 10);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]

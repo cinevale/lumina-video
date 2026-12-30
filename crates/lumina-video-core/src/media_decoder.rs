@@ -1507,6 +1507,7 @@ mod tests {
                 Some(pts) => Ok(Receive::Item(crate::media_backend::DecodedVideo {
                     pts,
                     frame: crate::video::DecodedFrame::Cpu(crate::video::CpuFrame {
+                        full_range: false,
                         format: crate::video::PixelFormat::Yuv420p,
                         width: self.height * 16 / 9,
                         height: self.height,
@@ -1865,6 +1866,7 @@ mod tests {
                     Ok(Receive::Item(crate::media_backend::DecodedVideo {
                         pts,
                         frame: crate::video::DecodedFrame::Cpu(crate::video::CpuFrame {
+                            full_range: false,
                             format: crate::video::PixelFormat::Yuv420p,
                             width: self.height * 16 / 9,
                             height: self.height,

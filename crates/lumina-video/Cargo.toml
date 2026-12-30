@@ -82,6 +82,10 @@ opus = { workspace = true }
 symphonia-codec-aac = { workspace = true }
 symphonia-core = { workspace = true }
 
+# Renders video.wgsl on lavapipe in the full range shader test
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+pollster = "0.4"
+
 # macOS native AVFoundation/VideoToolbox decoder + zero-copy (always enabled on macOS)
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { workspace = true }

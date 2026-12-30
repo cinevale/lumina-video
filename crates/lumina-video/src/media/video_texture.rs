@@ -126,6 +126,7 @@ pub(crate) fn pipeline_kind_for(format: PixelFormat) -> PipelineKind {
 pub struct VideoRenderResources {
     /// The render pipeline for YUV to RGB conversion
     pipeline_yuv420p: wgpu::RenderPipeline,
+    pipeline_yuv420p_full: wgpu::RenderPipeline,
     /// The render pipeline for NV12 format
     pipeline_nv12: wgpu::RenderPipeline,
     pipeline_yuv420p10: wgpu::RenderPipeline,
@@ -306,6 +307,7 @@ impl VideoRenderResources {
         };
 
         let pipeline_yuv420p = create_pipeline("fs_main", "video_pipeline_yuv420p");
+        let pipeline_yuv420p_full = create_pipeline("fs_main_full", "video_pipeline_yuv420p_full");
         let pipeline_nv12 = create_pipeline("fs_main_nv12", "video_pipeline_nv12");
         let pipeline_yuv420p10 = create_pipeline("fs_main_yuv420p10", "video_pipeline_yuv420p10");
         let pipeline_p010 = create_pipeline("fs_main_p010", "video_pipeline_p010");
@@ -336,6 +338,7 @@ impl VideoRenderResources {
 
         Self {
             pipeline_yuv420p,
+            pipeline_yuv420p_full,
             pipeline_nv12,
             pipeline_yuv420p10,
             pipeline_p010,
@@ -447,6 +450,8 @@ pub struct VideoTexture {
     height: u32,
     /// Pixel format
     format: PixelFormat,
+    /// The uploaded YUV is full range, so the Yuv420p pipeline must not expand studio range
+    full_range: bool,
     /// Keeps the Android AHardwareBuffer alive for the texture's lifetime.
     /// The Vulkan-imported texture references the underlying buffer memory,
     /// so we must prevent AHardwareBuffer_release until the texture is dropped.
@@ -568,6 +573,7 @@ impl VideoTexture {
             width,
             height,
             format,
+            full_range: false,
             #[cfg(target_os = "android")]
             _android_owner: None,
             #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -647,6 +653,7 @@ impl VideoTexture {
             width,
             height,
             format,
+            full_range: false,
             #[cfg(target_os = "android")]
             _android_owner: None,
             #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -781,6 +788,7 @@ impl VideoTexture {
             width,
             height,
             format,
+            full_range: false,
             #[cfg(target_os = "android")]
             _android_owner: None,
             #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -1880,7 +1888,8 @@ mod native_render_callback {
                     }
 
                     // Upload frame data
-                    if let Some(ref texture) = *texture_guard {
+                    if let Some(ref mut texture) = *texture_guard {
+                        texture.full_range = cpu_frame.full_range;
                         texture.upload(queue, cpu_frame);
                     }
                 } else {
@@ -1971,6 +1980,9 @@ mod native_render_callback {
             let texture_guard = self.texture.lock();
             if let Some(ref texture) = *texture_guard {
                 let pipeline = match pipeline_kind_for(texture.format) {
+                    PipelineKind::Yuv420p if texture.full_range => {
+                        &video_resources.pipeline_yuv420p_full
+                    }
                     PipelineKind::Yuv420p => &video_resources.pipeline_yuv420p,
                     PipelineKind::Nv12 => &video_resources.pipeline_nv12,
                     PipelineKind::Yuv420p10 => &video_resources.pipeline_yuv420p10,
@@ -2036,5 +2048,234 @@ mod pipeline_choice_tests {
             !body.contains("pipeline_kind_for(self.format)"),
             "self.format is the callback default and is Yuv420p for a first NV12 frame"
         );
+        assert!(
+            body.contains("PipelineKind::Yuv420p if texture.full_range"),
+            "full range I420 must take the full range pipeline"
+        );
+        let code = source
+            .split("mod pipeline_choice_tests")
+            .next()
+            .unwrap_or(source);
+        assert!(
+            code.contains("texture.full_range = cpu_frame.full_range;"),
+            "the uploaded frame's range must reach the texture"
+        );
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod full_range_shader_tests {
+    use std::borrow::Cow;
+
+    /// Renders one Y/U/V sample through a fragment entry of video.wgsl on a software adapter.
+    fn render(device: &wgpu::Device, queue: &wgpu::Queue, entry: &str, yuv: [u8; 3]) -> [u8; 3] {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("video.wgsl"))),
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: None,
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some(entry),
+                targets: &[Some(wgpu::TextureFormat::Rgba8Unorm.into())],
+                compilation_options: Default::default(),
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let plane = |value: u8| {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            queue.write_texture(
+                texture.as_image_copy(),
+                &[value],
+                wgpu::TexelCopyBufferLayout::default(),
+                texture.size(),
+            );
+            texture.create_view(&Default::default())
+        };
+        let (y, u, v) = (plane(yuv[0]), plane(yuv[1]), plane(yuv[2]));
+        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&uniforms, 0, bytemuck::cast_slice(&[1.0f32, 1.0, 0.0, 0.0]));
+        let sampler = device.create_sampler(&Default::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniforms.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&y),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&u),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&v),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 64,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 256,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let view = target.create_view(&Default::default());
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.draw(0..6, 0..1);
+        }
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256),
+                    rows_per_image: None,
+                },
+            },
+            target.size(),
+        );
+        queue.submit([encoder.finish()]);
+        let slice = readback.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |r| r.expect("map the readback"));
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("wait for the readback");
+        let data = slice.get_mapped_range().expect("mapped readback");
+        [data[0], data[1], data[2]]
+    }
+
+    /// FFmpeg's own full range BT.709 conversion of one 2x2 yuvj420p block of `yuv`.
+    fn ffmpeg_rgb(yuv: [u8; 3]) -> Option<[u8; 3]> {
+        use std::io::Write;
+        let mut child = std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error"])
+            .args([
+                "-f", "rawvideo", "-pix_fmt", "yuvj420p", "-s", "2x2", "-i", "-",
+            ])
+            .args(["-sws_flags", "accurate_rnd+full_chroma_int+bitexact"])
+            .args([
+                "-vf",
+                "scale=in_color_matrix=bt709:in_range=pc:out_range=pc",
+            ])
+            .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .ok()?;
+        let block = [yuv[0], yuv[0], yuv[0], yuv[0], yuv[1], yuv[2]];
+        child.stdin.take()?.write_all(&block).ok()?;
+        let out = child.wait_with_output().ok()?;
+        (out.status.success() && out.stdout.len() == 12)
+            .then(|| [out.stdout[0], out.stdout[1], out.stdout[2]])
+    }
+
+    #[test]
+    fn full_range_yuv420p_matches_ffmpegs_full_range_conversion() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let Ok(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+        else {
+            eprintln!("no software Vulkan adapter (lavapipe), skipping");
+            return;
+        };
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&Default::default())).expect("device");
+        // Black, white, mid grey, and saturated samples that clip differently in studio range.
+        for yuv in [
+            [0u8, 128, 128],
+            [255, 128, 128],
+            [128, 128, 128],
+            [54, 99, 255],
+            [182, 30, 12],
+            [18, 255, 116],
+            [10, 140, 120],
+        ] {
+            let Some(want) = ffmpeg_rgb(yuv) else {
+                eprintln!("ffmpeg missing, skipping");
+                return;
+            };
+            let got = render(&device, &queue, "fs_main_full", yuv);
+            for c in 0..3 {
+                assert!(
+                    (i32::from(got[c]) - i32::from(want[c])).abs() <= 3,
+                    "YUV {yuv:?}: shader gives {got:?}, FFmpeg {want:?}"
+                );
+            }
+        }
     }
 }

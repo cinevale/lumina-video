@@ -839,16 +839,19 @@ pub struct CpuFrame {
     pub height: u32,
     /// Pixel data planes
     pub planes: Vec<Plane>,
+    /// YUV samples use the full code range (JPEG, `yuvj420p`), not studio range (16-235)
+    pub full_range: bool,
 }
 
 impl CpuFrame {
-    /// Creates a new CpuFrame with the given parameters.
+    /// Creates a new CpuFrame with the given parameters, in studio range.
     pub fn new(format: PixelFormat, width: u32, height: u32, planes: Vec<Plane>) -> Self {
         Self {
             format,
             width,
             height,
             planes,
+            full_range: false,
         }
     }
 

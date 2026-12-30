@@ -242,3 +242,61 @@ fn videotoolbox_frames_carry_their_pixel_buffer_and_format() {
         assert_eq!(frames, 30, "{name}: {:?}", dec.decode_path());
     }
 }
+
+/// VideoToolbox's 10-bit output (P010 IOSurfaces, imported as 16-bit planes) draws the same picture as the same frames
+/// decoded in software (10-bit CPU planes) through the same renderer.
+#[test]
+fn videotoolbox_ten_bit_frames_draw_like_software() {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter =
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+            .expect("adapter");
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_features: wgpu::Features::TEXTURE_FORMAT_16BIT_NORM,
+        ..Default::default()
+    }))
+    .expect("device");
+    let renderer = VideoRenderer::new(&device, TARGET).expect("renderer");
+    renderer.set_color_params(&queue, ColorParams::default());
+    let name = "counter_hevc_10bit.mkv";
+    let drawn = |hardware: bool| {
+        let mut providers = default_providers().expect("providers");
+        if !hardware {
+            providers.hardware_video.clear();
+        }
+        let mut dec = MediaVideoDecoder::open(&fixture(name), Arc::new(providers)).expect("open");
+        let mut frames = Vec::new();
+        while let Some(frame) = dec.decode_next().expect("decode") {
+            assert_eq!(
+                matches!(frame.frame, DecodedFrame::MacOS(_)),
+                hardware,
+                "{name}: {:?}",
+                dec.decode_path()
+            );
+            let tex = renderer
+                .import_frame(&device, &queue, &frame.frame, None)
+                .expect("import");
+            frames.push((frame.pts, render(&device, &queue, &renderer, &tex)));
+        }
+        frames
+    };
+    let (ours, theirs) = (drawn(true), drawn(false));
+    assert_eq!(ours.len(), 30, "{name}: VideoToolbox frames");
+    assert_eq!(
+        ours.iter().map(|f| f.0).collect::<Vec<_>>(),
+        theirs.iter().map(|f| f.0).collect::<Vec<_>>(),
+        "{name}: timestamps"
+    );
+    let largest = ours
+        .iter()
+        .zip(&theirs)
+        .flat_map(|((_, a), (_, b))| a.iter().zip(b).map(|(x, y)| x.abs_diff(*y)))
+        .max()
+        .unwrap_or(0);
+    eprintln!("{name}: largest difference from software {largest}");
+    // Same samples, same shader maths: within rounding.
+    assert!(
+        largest <= 2,
+        "{name}: largest difference from software {largest}"
+    );
+}

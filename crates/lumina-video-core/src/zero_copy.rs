@@ -476,6 +476,9 @@ pub mod macos {
             wgpu::TextureFormat::Rgba8Unorm => Ok(MTLPixelFormat::RGBA8Unorm),
             wgpu::TextureFormat::R8Unorm => Ok(MTLPixelFormat::R8Unorm),
             wgpu::TextureFormat::Rg8Unorm => Ok(MTLPixelFormat::RG8Unorm),
+            // P010's planes (VideoToolbox's 10-bit output).
+            wgpu::TextureFormat::R16Unorm => Ok(MTLPixelFormat::R16Unorm),
+            wgpu::TextureFormat::Rg16Unorm => Ok(MTLPixelFormat::RG16Unorm),
             wgpu::TextureFormat::Bgra8UnormSrgb => Ok(MTLPixelFormat::BGRA8Unorm_sRGB),
             wgpu::TextureFormat::Rgba8UnormSrgb => Ok(MTLPixelFormat::RGBA8Unorm_sRGB),
             _ => {

@@ -586,18 +586,19 @@ impl VideoRenderer {
                 .map_err(err)?;
                 [t, dummy(), dummy()]
             }
-            PixelFormat::Nv12 => {
+            PixelFormat::Nv12 | PixelFormat::P010 => {
                 let (w, h) = (surface.width, surface.height);
+                let (luma, chroma) = if surface.format == PixelFormat::P010 {
+                    (
+                        wgpu::TextureFormat::R16Unorm,
+                        wgpu::TextureFormat::Rg16Unorm,
+                    )
+                } else {
+                    (wgpu::TextureFormat::R8Unorm, wgpu::TextureFormat::Rg8Unorm)
+                };
                 // SAFETY: the surface's owner keeps the IOSurface alive.
                 let y = unsafe {
-                    zc::import_iosurface_plane(
-                        device,
-                        surface.io_surface,
-                        0,
-                        w,
-                        h,
-                        wgpu::TextureFormat::R8Unorm,
-                    )
+                    zc::import_iosurface_plane(device, surface.io_surface, 0, w, h, luma)
                 }
                 .map_err(err)?;
                 // SAFETY: the surface's owner keeps the IOSurface alive.
@@ -608,7 +609,7 @@ impl VideoRenderer {
                         1,
                         w.div_ceil(2),
                         h.div_ceil(2),
-                        wgpu::TextureFormat::Rg8Unorm,
+                        chroma,
                     )
                 }
                 .map_err(err)?;

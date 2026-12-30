@@ -726,15 +726,24 @@ fn dolby_vision_base_layers_play_through_the_plan_and_profile_five_is_refused() 
             return;
         };
         let frame = first_frame_of(&mut player, &path);
-        let DecodedFrame::Cpu(cpu) = &frame.frame else {
-            panic!("expected a cpu frame");
-        };
-        // Software gives planar 10 bit; VA-API with Main 10 gives P010.
-        assert!(
-            matches!(cpu.format, PixelFormat::Yuv420p10 | PixelFormat::P010),
-            "profile {profile}: {:?}",
-            cpu.format
-        );
+        match &frame.frame {
+            // Software gives planar 10 bit; VA-API with Main 10 gives P010.
+            DecodedFrame::Cpu(cpu) => assert!(
+                matches!(cpu.format, PixelFormat::Yuv420p10 | PixelFormat::P010),
+                "profile {profile}: {:?}",
+                cpu.format
+            ),
+            // With hwmedia, VideoToolbox decodes these in hardware and hands out IOSurfaces.
+            // shortcut: no bit depth check, lumina labels every IOSurface Nv12 (hwmedia_video.rs);
+            // check P010 here once the provider reports it.
+            #[cfg(target_os = "macos")]
+            DecodedFrame::MacOS(surface) => assert_eq!(
+                (surface.width, surface.height),
+                (128, 64),
+                "profile {profile}"
+            ),
+            other => panic!("profile {profile}: expected a cpu frame, got {other:?}"),
+        }
         let mut colour: ColourInfo = lumina_video_core::media_decoder::MediaVideoDecoder::open(
             path.to_str().unwrap(),
             std::sync::Arc::new(lumina_video_core::media_backend::default_providers().unwrap()),

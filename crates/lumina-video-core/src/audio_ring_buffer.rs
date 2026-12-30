@@ -77,6 +77,8 @@ struct RingBufferShared {
     underrun_count: AtomicU64,
     /// Whether the producer is still alive.
     alive: AtomicBool,
+    /// The producer reached the end of its input (cleared by a flush).
+    finished: AtomicBool,
     /// Flush generation counter — incremented by producer on seek/flush.
     flush_generation: AtomicU64,
     applied_generation: AtomicU64,
@@ -170,6 +172,7 @@ pub fn audio_ring_buffer(config: RingBufferConfig) -> (RingBufferProducer, RingB
         overflow_count: AtomicU64::new(0),
         underrun_count: AtomicU64::new(0),
         alive: AtomicBool::new(true),
+        finished: AtomicBool::new(false),
         flush_generation: AtomicU64::new(0),
         applied_generation: AtomicU64::new(0),
         flush_pos: AtomicUsize::new(0),
@@ -198,13 +201,17 @@ impl RingBufferProducer {
     pub fn request_flush(&self) {
         let s = &self.shared;
         s.prefilled.store(false, Ordering::Relaxed);
+        s.finished.store(false, Ordering::Relaxed);
         s.flush_pos
             .store(s.write_pos.load(Ordering::Relaxed), Ordering::Relaxed);
         // Generation increment is the Release point — consumer's Acquire sees prefilled=false
         s.flush_generation.fetch_add(1, Ordering::Release);
     }
 
-    pub fn release_prefill(&self) {
+    /// Marks the end of the input: what's queued plays even if shorter than the prefill, then
+    /// [`RingBufferConsumer::finished`] says the silence after it is the end, not an underrun.
+    pub fn finish(&self) {
+        self.shared.finished.store(true, Ordering::Relaxed);
         self.shared.prefilled.store(true, Ordering::Release);
     }
 
@@ -386,6 +393,11 @@ impl RingBufferConsumer {
         s.total_read.fetch_add(1, Ordering::Relaxed);
 
         ReadSample::Sample(sample)
+    }
+
+    /// Whether the producer reached the end of its input (since the last flush).
+    pub fn finished(&self) -> bool {
+        self.shared.finished.load(Ordering::Acquire)
     }
 
     pub fn take_due_rate(&mut self) -> Option<f32> {

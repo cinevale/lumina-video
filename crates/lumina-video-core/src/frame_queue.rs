@@ -983,6 +983,8 @@ struct AudioCommandContext<'a> {
     )
 ))]
 trait AudioSource {
+    fn decode_next(&mut self) -> Result<Option<crate::audio::AudioSamples>, String>;
+    fn is_eof(&self) -> bool;
     fn seek(&mut self, position: Duration) -> Result<(), String>;
     fn select_track(&mut self, track: u32) -> Result<(), String>;
     fn set_output_rate(&mut self, sample_rate: u32);
@@ -998,6 +1000,14 @@ trait AudioSource {
     )
 ))]
 impl AudioSource for AudioDecoder {
+    fn decode_next(&mut self) -> Result<Option<crate::audio::AudioSamples>, String> {
+        AudioDecoder::decode_next(self).map_err(|e| e.to_string())
+    }
+
+    fn is_eof(&self) -> bool {
+        AudioDecoder::is_eof(self)
+    }
+
     fn seek(&mut self, position: Duration) -> Result<(), String> {
         AudioDecoder::seek(self, position).map_err(|e| e.to_string())
     }
@@ -1442,44 +1452,55 @@ fn audio_thread_main(
             continue;
         }
 
-        // Decode the next audio samples
-        let samples = match decoder.decode_next() {
-            Ok(Some(samples)) => {
-                if state.seeking {
-                    tracing::debug!("Audio: got frame after seek, exiting seeking state");
-                    state.seeking = false;
-                }
-                state.empty_decode_count = 0;
-                samples
-            }
-            Ok(None) => {
-                let eof = decoder.is_eof();
-                if eof {
-                    feed.finish();
-                }
-                state.on_empty_decode(eof);
-                thread::sleep(Duration::from_millis(10));
-                continue;
-            }
-            Err(e) => {
-                tracing::error!("Audio decode error: {}", e);
-                thread::sleep(Duration::from_millis(10));
-                continue;
-            }
-        };
+        if let Some(wait) = feed_once(&mut decoder, &mut feed, &mut state) {
+            thread::sleep(wait);
+        }
+    }
+}
 
-        // Write decoded samples to ring buffer
-        feed.write(&samples);
-
-        // Adaptive backpressure: the ring buffer is non-blocking (overwrites on overflow),
-        // so we must throttle the decode thread. When the buffer is comfortably full,
-        // sleep for roughly one audio frame duration. When low, decode at max speed.
-        let fill = feed.fill_level();
-        let cap = feed.capacity();
-        if fill > cap / 2 {
-            thread::sleep(Duration::from_millis(20));
-        } else if fill > cap / 4 {
-            thread::sleep(Duration::from_millis(5));
+/// Decodes the next block into the ring if it has room for it; returns how long to wait before the next pass.
+///
+/// The ring overwrites when full and its reader then skips half of it (`RingBufferConsumer::read_sample`), so
+/// nothing is decoded while it's over half full. A fixed sleep after each block let blocks longer than the sleep
+/// (MP3's 24 ms against 20 ms) outrun playback: the sound skipped ahead of the picture, ran out about 15% before
+/// the end, and the audio clock stopped there.
+#[cfg(all(
+    feature = "ffmpeg",
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
+))]
+fn feed_once<D: AudioSource>(
+    decoder: &mut D,
+    feed: &mut crate::ring_feed::RingFeed,
+    state: &mut AudioWorkerState,
+) -> Option<Duration> {
+    if feed.fill_level() > feed.capacity() / 2 {
+        return Some(Duration::from_millis(5));
+    }
+    match decoder.decode_next() {
+        Ok(Some(samples)) => {
+            if state.seeking {
+                tracing::debug!("Audio: got frame after seek, exiting seeking state");
+                state.seeking = false;
+            }
+            state.empty_decode_count = 0;
+            feed.write(&samples);
+            None
+        }
+        Ok(None) => {
+            let eof = decoder.is_eof();
+            if eof {
+                feed.finish();
+            }
+            state.on_empty_decode(eof);
+            Some(Duration::from_millis(10))
+        }
+        Err(e) => {
+            tracing::error!("Audio decode error: {}", e);
+            Some(Duration::from_millis(10))
         }
     }
 }
@@ -1489,6 +1510,10 @@ fn audio_thread_main(
 /// This handles frame timing based on presentation timestamps.
 /// Number of smooth frames required to end recovery mode.
 const RECOVERY_FRAME_THRESHOLD: u32 = 30;
+
+/// Audio as master: how long the video may have nothing to show before the sound waits for it. Longer than a
+/// slow decoder's late frames (those keep the sound and drop frames), like gpui-video's `STALL`.
+const SOUND_WAITS_AFTER: Duration = Duration::from_millis(500);
 
 /// Wall-clock duration before forcing a resync when stuck.
 /// This handles videos with sparse keyframes where gaps > position clamp can occur.
@@ -1573,6 +1598,11 @@ pub struct FrameScheduler {
     playback_requested: bool,
     /// True if we're stalled (queue empty during playback)
     stalled: bool,
+    /// When the queue last ran empty during playback.
+    stalled_since: Option<std::time::Instant>,
+    /// Audio as master: the sound's position, its output paused because the video starved for
+    /// `SOUND_WAITS_AFTER`, until the picture catches up with it.
+    held_sound: Option<Duration>,
     /// A/V sync metrics tracker
     sync_metrics: SyncMetrics,
     /// Audio handle for getting playback position
@@ -1670,6 +1700,8 @@ impl FrameScheduler {
             waiting_for_first_frame: false,
             playback_requested: false,
             stalled: false,
+            stalled_since: None,
+            held_sound: None,
             sync_metrics: SyncMetrics::new(),
             audio_handle: None,
             frames_since_recovery: 0,
@@ -1771,6 +1803,7 @@ impl FrameScheduler {
         self.audio_start_pos = Duration::ZERO;
         self.initial_pts_bias_applied = false;
         self.deferred_epoch_pts = None;
+        self.held_sound = None;
         self.audio_stalled = false;
         self.audio_stall_start = None;
         self.ignore_audio_stall_until_recovered = false;
@@ -1902,7 +1935,8 @@ impl FrameScheduler {
 
         // Only use audio as master clock when explicitly enabled (VOD/FFmpeg).
         // MoQ live uses wall-clock for frame pacing to avoid late-bind discontinuity.
-        if !self.use_audio_as_sync_master {
+        // While the sound waits for the picture, the picture runs on its own clock.
+        if !self.use_audio_as_sync_master || self.held_sound.is_some() {
             return wall_clock_pos;
         }
 
@@ -1949,6 +1983,8 @@ impl FrameScheduler {
         self.playback_requested = true;
         self.waiting_for_first_frame = true;
         self.stalled = false;
+        // The first frame restarts the audio epoch.
+        self.held_sound = None;
         self.reset_rejection_tracking();
         self.last_clock_delta_log = None;
         self.last_clock_delta_values = None;
@@ -2001,6 +2037,7 @@ impl FrameScheduler {
         self.playback_start_position = position;
         self.current_frame = None;
         self.stalled = false;
+        self.held_sound = None;
         self.reset_rejection_tracking();
         self.seek_generation = self.seek_generation.wrapping_add(1);
         self.video_pts_bias = Duration::ZERO;
@@ -2162,9 +2199,11 @@ impl FrameScheduler {
         if !self.use_audio_as_sync_master || gap >= STALE_GAP_THRESHOLD {
             return None;
         }
-        let audio = self.audio_handle.as_ref()?;
-        if !audio.is_available() || audio.position_for_sync().is_zero() {
-            return None;
+        if self.held_sound.is_none() {
+            let audio = self.audio_handle.as_ref()?;
+            if !audio.is_available() || audio.position_for_sync().is_zero() {
+                return None;
+            }
         }
         let current = self.current_frame.as_ref()?;
         let half_step = next_pts.saturating_sub(current.pts) / 2;
@@ -2659,11 +2698,22 @@ impl FrameScheduler {
             let Some(next_pts) = queue.peek_pts() else {
                 // Queue is empty - we're stalled (buffering)
                 self.handle_stall();
+                if !queue.is_eos() {
+                    self.hold_sound_if_starved();
+                }
                 return self.current_frame.clone();
             };
 
             // We have frames - clear stall state and resync clock if needed
             self.clear_stall_if_needed();
+            // The picture reached the waiting sound (or came back past it): the sound's clock rules again.
+            if self.held_sound.is_some_and(|sound| next_pts >= sound) {
+                self.held_sound = None;
+                if let Some(ref ah) = self.audio_handle {
+                    ah.enable_playback_epoch();
+                }
+                tracing::debug!("Sound resumes with the picture at {:?}", next_pts);
+            }
             self.update_clock_drift_correction();
             self.drop_bias_once_audio_leads();
             let raw_sync_pos = self.sync_position();
@@ -3139,6 +3189,7 @@ impl FrameScheduler {
                 self.playback_start_position + self.scaled(start_time.elapsed());
         }
         self.stalled = true;
+        self.stalled_since = Some(std::time::Instant::now());
 
         // MoQ wall-clock mode: pause audio during video stalls so they stay in sync.
         // Without this, audio continues playing through the ring buffer while the
@@ -3163,6 +3214,35 @@ impl FrameScheduler {
         self.sync_metrics.start_recovery();
 
         tracing::debug!("Stalled at {:?} (queue empty)", self.current_position);
+    }
+
+    /// Audio as master: once the video has had nothing to show for `SOUND_WAITS_AFTER` (a network stall, not a
+    /// slow decoder), pauses the sound where it is; the picture resumes on its own clock and the sound joins it
+    /// when it gets there, so they restart together instead of the picture rushing to catch up.
+    fn hold_sound_if_starved(&mut self) {
+        if !self.use_audio_as_sync_master
+            || !self.stalled
+            || self.held_sound.is_some()
+            || !self
+                .stalled_since
+                .is_some_and(|since| since.elapsed() >= SOUND_WAITS_AFTER)
+        {
+            return;
+        }
+        let Some(ref ah) = self.audio_handle else {
+            return;
+        };
+        let sound = ah.position_for_sync();
+        if !ah.is_available() || sound.is_zero() {
+            return;
+        }
+        ah.clear_playback_epoch();
+        self.held_sound = Some(sound);
+        if let Some(ref frame) = self.current_frame {
+            // Where the picture's clock restarts (clear_stall_if_needed).
+            self.current_position = frame.pts;
+        }
+        tracing::debug!("Video starved: sound waits at {:?}", sound);
     }
 
     /// Clears stall state and resyncs clock when frames become available.
@@ -3295,6 +3375,10 @@ mod tests {
             channels: Vec<u16>,
             reject_tracks: bool,
             while_selecting: Option<Box<dyn FnMut()>>,
+            // It decodes `blocks` stereo blocks of `block_frames` frames; `decoded` so far.
+            blocks: usize,
+            block_frames: usize,
+            decoded: usize,
         }
 
         impl FakeSource {
@@ -3305,11 +3389,33 @@ mod tests {
                     channels: Vec::new(),
                     reject_tracks: false,
                     while_selecting: None,
+                    blocks: 0,
+                    block_frames: 0,
+                    decoded: 0,
                 }
             }
         }
 
         impl AudioSource for FakeSource {
+            fn decode_next(&mut self) -> Result<Option<crate::audio::AudioSamples>, String> {
+                if self.decoded == self.blocks {
+                    return Ok(None);
+                }
+                let pts =
+                    Duration::from_secs(self.decoded as u64 * self.block_frames as u64) / RATE;
+                self.decoded += 1;
+                Ok(Some(crate::audio::AudioSamples {
+                    data: vec![0.5; self.block_frames * 2],
+                    sample_rate: RATE,
+                    channels: 2,
+                    pts,
+                }))
+            }
+
+            fn is_eof(&self) -> bool {
+                self.decoded == self.blocks
+            }
+
             fn seek(&mut self, position: Duration) -> Result<(), String> {
                 self.seeks.push(position);
                 Ok(())
@@ -3395,6 +3501,50 @@ mod tests {
                     },
                 )
             }
+        }
+
+        /// Regression: the worker slept 20 ms after each block once the ring was half full, so 24 ms MP3 blocks
+        /// outran playback by a fifth. The ring overwrote, its reader skipped half of it each time, and a 30 s clip
+        /// ran out of sound at 25.5 s, where the audio clock stopped. Plays 30 s of MP3-sized blocks through
+        /// `feed_once` on a simulated clock (a decode takes no time, a wait passes while the device plays).
+        #[test]
+        fn decoding_waits_for_playback_and_drops_nothing() {
+            let handle = AudioHandle::new();
+            let (producer, consumer) = audio_ring_buffer(RingBufferConfig::for_vod(RATE, 2));
+            let mut pump = OutputPump::new(consumer, handle.clone(), 2);
+            let mut feed = RingFeed::new(producer, handle.clone(), RATE);
+            let mut state = AudioWorkerState::new();
+            let mut source = FakeSource::new();
+            (source.blocks, source.block_frames) = (1250, 1152);
+            handle.start_playback_epoch();
+            let mut passes = 0;
+            while !(source.is_eof() && feed.fill_level() == 0) {
+                passes += 1;
+                assert!(passes < 100_000, "the feed never drained");
+                if let Some(wait) = feed_once(&mut source, &mut feed, &mut state) {
+                    let frames = (wait.as_secs_f64() * f64::from(RATE)) as usize;
+                    pump.fill_with(&mut vec![0.0f32; frames * 2], true, |s| s);
+                }
+            }
+            let metrics = feed.metrics();
+            assert_eq!(metrics.overflow_count, 0, "{metrics:?}");
+            assert_eq!(metrics.total_read, metrics.total_written, "{metrics:?}");
+            assert_eq!(handle.position_for_sync(), Duration::from_secs(30));
+        }
+
+        /// Regression: a sound track shorter than its video (MP3 30.0 s, video 30.066 s) stopped the audio clock
+        /// at its end, so the last frames never came due and playback never ended. A seek takes that back.
+        #[test]
+        fn the_clock_runs_on_after_the_sound_ends_until_a_seek() {
+            let mut rig = Rig::new();
+            rig.start_at(Duration::ZERO);
+            rig.write_seconds(1.0);
+            rig.feed.finish();
+            rig.play_seconds(2.0);
+            assert_eq!(rig.handle.position_for_sync(), Duration::from_secs(2));
+            rig.send(DecodeCommand::Seek(Duration::ZERO));
+            rig.play_seconds(1.0);
+            assert_eq!(rig.handle.samples_played(), 0);
         }
 
         #[test]
@@ -3768,6 +3918,144 @@ mod tests {
             worst = worst.max(shown.abs_diff(audio));
         }
         assert!(worst <= STEP, "worst offset {worst:?}");
+    }
+
+    impl Rig {
+        /// Plays and shows frames until the queue runs dry while the sound plays on to `sound_lead` past the
+        /// last frame, then lets the video starve for `starved` (backdated, not slept).
+        fn starve(&mut self, frames: usize, sound_lead: Duration, starved: Duration) -> Duration {
+            self.decode(frames);
+            assert_eq!(self.present(), Some(Duration::ZERO));
+            for _ in 1..frames {
+                self.play_audio(STEP);
+                self.present();
+            }
+            let last = self.next_pts - STEP;
+            assert_eq!(self.present(), Some(last), "every frame shown");
+            self.play_audio(sound_lead);
+            self.present();
+            assert!(self.scheduler.is_stalled(), "the empty queue is a stall");
+            let since = self.scheduler.stalled_since.unwrap();
+            self.scheduler.stalled_since = Some(since - starved);
+            self.present();
+            last
+        }
+    }
+
+    const MS: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn a_starved_video_holds_the_sound_and_both_restart_together() {
+        let mut rig = Rig::new(Duration::ZERO, Duration::ZERO);
+        let lead = Duration::from_millis(280);
+        let last = rig.starve(10, lead, SOUND_WAITS_AFTER);
+        let sound = last + lead;
+        assert!(rig.audio.playback_epoch().is_none(), "the sound waits");
+        assert_eq!(rig.scheduler.held_sound, Some(sound));
+        // The network comes back: the picture resumes at its own pace from where it froze, not at the sound's.
+        rig.decode(20);
+        assert_eq!(rig.present(), Some(last), "no rush to the sound");
+        let mut shown = last;
+        while shown + STEP < sound {
+            let next = shown + STEP;
+            // On the picture's clock (restarted at the frozen frame) `next` is due half a frame before its pts:
+            // 10 ms short of that it waits...
+            let due_after = next - last - STEP / 2;
+            let ago = |d: Duration| Some(std::time::Instant::now() - d);
+            rig.scheduler.playback_start_time = ago(due_after - 10 * MS);
+            assert_eq!(rig.present(), Some(shown), "{next:?} shown early");
+            assert!(
+                rig.audio.playback_epoch().is_none(),
+                "sound back at {shown:?}"
+            );
+            // ...and at it, it's shown.
+            rig.scheduler.playback_start_time = ago(due_after);
+            shown = rig.present().unwrap();
+            assert_eq!(shown, next);
+        }
+        // The next frame is where the sound stopped: the sound plays on from there, with it.
+        assert_eq!(rig.present(), Some(sound));
+        assert!(rig.audio.playback_epoch().is_some(), "sound resumed");
+        assert_eq!(rig.scheduler.held_sound, None);
+        assert_eq!(
+            rig.audio.position_for_sync(),
+            sound,
+            "the sound resumes where it stopped"
+        );
+        // From here the sound leads again.
+        rig.play_audio(STEP);
+        assert_eq!(rig.present(), Some(sound + STEP));
+    }
+
+    #[test]
+    fn late_frames_and_the_end_of_the_video_never_pause_the_sound() {
+        // A slow decoder: the queue runs dry for less than SOUND_WAITS_AFTER at a time.
+        let mut rig = Rig::new(Duration::ZERO, Duration::ZERO);
+        let mut last = rig.starve(10, STEP * 3, SOUND_WAITS_AFTER - STEP);
+        // Starved again and again, never as long as SOUND_WAITS_AFTER at once but longer in all.
+        for _ in 0..3 {
+            assert!(
+                rig.audio.playback_epoch().is_some(),
+                "sound paused for late frames"
+            );
+            rig.decode(1);
+            last += STEP;
+            assert_eq!(rig.present(), Some(last), "the late frame is shown at once");
+            rig.play_audio(STEP);
+            rig.present();
+            let since = rig.scheduler.stalled_since.unwrap();
+            rig.scheduler.stalled_since = Some(since - (SOUND_WAITS_AFTER - STEP));
+            rig.present();
+        }
+        // The end of the video: the sound plays on to its own end.
+        let mut rig = Rig::new(Duration::ZERO, Duration::ZERO);
+        rig.queue.set_eos();
+        rig.starve(10, Duration::from_secs(2), Duration::from_secs(2));
+        assert!(
+            rig.audio.playback_epoch().is_some(),
+            "sound paused at the end"
+        );
+    }
+
+    #[test]
+    fn a_seek_while_the_sound_waits_starts_both_clocks_again() {
+        let mut rig = Rig::new(Duration::ZERO, Duration::ZERO);
+        rig.starve(10, STEP, SOUND_WAITS_AFTER);
+        assert!(rig.scheduler.held_sound.is_some());
+        rig.scheduler.seek(Duration::from_secs(5));
+        assert_eq!(rig.scheduler.held_sound, None);
+        rig.audio.set_audio_base_pts(Duration::from_secs(5));
+        rig.next_pts = Duration::from_secs(5);
+        rig.decode(5);
+        assert_eq!(rig.present(), Some(Duration::from_secs(5)));
+        assert!(
+            rig.audio.playback_epoch().is_some(),
+            "the seek's first frame starts the sound"
+        );
+        rig.play_audio(STEP);
+        assert_eq!(rig.present(), Some(Duration::from_secs(5) + STEP));
+    }
+
+    #[test]
+    fn a_picture_back_past_the_waiting_sound_lets_it_play_at_once() {
+        // Content lost on both sides of an outage: the video comes back 10 s on, the sound (re-anchored by the
+        // feed) 5 s on. The sound plays at once; the picture waits for it, then both run in step.
+        let mut rig = Rig::new(Duration::ZERO, Duration::ZERO);
+        rig.starve(10, STEP, SOUND_WAITS_AFTER);
+        assert!(rig.scheduler.held_sound.is_some());
+        let video = Duration::from_secs(10);
+        rig.next_pts = video;
+        rig.decode(5);
+        let sound = Duration::from_secs(5);
+        rig.audio.reset_samples_played();
+        rig.audio.set_audio_base_pts(sound);
+        assert_eq!(rig.present(), Some(STEP * 9), "a frame 10 s on waits");
+        assert!(rig.audio.playback_epoch().is_some(), "the sound plays");
+        assert_eq!(rig.audio.position_for_sync(), sound);
+        rig.play_audio(video - sound);
+        assert_eq!(rig.present(), Some(video));
+        rig.play_audio(STEP);
+        assert_eq!(rig.present(), Some(video + STEP));
     }
 
     #[test]

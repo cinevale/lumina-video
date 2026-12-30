@@ -176,6 +176,12 @@ impl OutputPump {
                 self.consumer.acknowledge_flush();
                 None
             }
+            // After the end of the sound, silence counts as played: the clock runs on, so video longer than
+            // its sound plays to its end instead of waiting for audio that never comes.
+            ReadSample::Empty if self.consumer.finished() => {
+                self.pending += 1;
+                Some(0.0)
+            }
             ReadSample::Empty => None,
         }
     }

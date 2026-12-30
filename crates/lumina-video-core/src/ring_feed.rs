@@ -1,11 +1,17 @@
 use crate::audio::{AudioHandle, AudioSamples};
 use crate::audio_ring_buffer::{RingBufferMetrics, RingBufferProducer};
+use std::time::Duration;
+
+/// A forward jump this big between two decoded blocks (each well under it) is sound the demuxer skipped, as
+/// after a network outage: the clock restarts at the new timestamp instead of counting on from the old one.
+const SKIPPED_SOUND: Duration = Duration::from_millis(500);
 
 pub struct RingFeed {
     producer: RingBufferProducer,
     handle: AudioHandle,
     rate: u32,
     awaiting_first: bool,
+    last_pts: Option<Duration>,
 }
 
 impl RingFeed {
@@ -15,6 +21,7 @@ impl RingFeed {
             handle,
             rate,
             awaiting_first: true,
+            last_pts: None,
         }
     }
 
@@ -35,6 +42,18 @@ impl RingFeed {
     }
 
     pub fn write(&mut self, samples: &AudioSamples) {
+        if self
+            .last_pts
+            .is_some_and(|last| samples.pts > last + SKIPPED_SOUND)
+        {
+            tracing::warn!(
+                "Audio jumped from {:?} to {:?}: restarting its clock there",
+                self.last_pts,
+                samples.pts
+            );
+            self.flush();
+        }
+        self.last_pts = Some(samples.pts);
         if self.awaiting_first {
             self.awaiting_first = false;
             self.handle
@@ -47,10 +66,11 @@ impl RingFeed {
     pub fn flush(&mut self) {
         self.producer.request_flush();
         self.awaiting_first = true;
+        self.last_pts = None;
     }
 
     pub fn finish(&self) {
-        self.producer.release_prefill();
+        self.producer.finish();
     }
 
     pub fn set_speed(&self, speed: f32) -> u32 {
@@ -102,13 +122,41 @@ mod tests {
         let mut f = feed();
         f.write(&block(Duration::from_secs(5), 100));
         assert_eq!(f.handle().audio_base_pts(), Some(Duration::from_secs(5)));
-        f.write(&block(Duration::from_secs(6), 100));
+        // The next block (100 frames at 48 kHz is ~2 ms).
+        f.write(&block(Duration::from_micros(5_002_083), 100));
         assert_eq!(f.handle().audio_base_pts(), Some(Duration::from_secs(5)));
         assert_eq!(f.fill_level(), 400);
         f.flush();
         assert!(f.awaiting_first());
         f.write(&block(Duration::from_secs(9), 10));
         assert_eq!(f.handle().audio_base_pts(), Some(Duration::from_secs(9)));
+    }
+
+    #[test]
+    fn skipped_sound_restarts_the_clock_at_its_timestamp() {
+        use crate::audio_ring_buffer::ReadSample;
+        let (producer, mut consumer) = audio_ring_buffer(RingBufferConfig {
+            capacity_samples: 1 << 12,
+            prefill_samples: 0,
+        });
+        let mut f = RingFeed::new(producer, AudioHandle::new(), 48_000);
+        let ms = Duration::from_millis;
+        // Blocks 24 ms apart, then a 100 ms hole (jitter, kept), then 10 s missing (lost to an outage).
+        for pts in [ms(2_000), ms(2_024), ms(2_124)] {
+            f.write(&block(pts, 10));
+        }
+        assert_eq!(f.handle().audio_base_pts(), Some(ms(2_000)));
+        assert_eq!(f.fill_level(), 60);
+        f.write(&block(ms(12_384), 10));
+        assert_eq!(f.handle().audio_base_pts(), Some(ms(12_384)));
+        // What was queued before the hole is dropped with the old clock: the device plays on from the new block.
+        assert_eq!(consumer.read_sample(), ReadSample::Flushed);
+        consumer.acknowledge_flush();
+        let mut got = 0;
+        while let ReadSample::Sample(_) = consumer.read_sample() {
+            got += 1;
+        }
+        assert_eq!(got, 20);
     }
 
     #[test]

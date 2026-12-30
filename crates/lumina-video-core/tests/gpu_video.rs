@@ -733,15 +733,19 @@ fn dolby_vision_base_layers_play_through_the_plan_and_profile_five_is_refused() 
                 "profile {profile}: {:?}",
                 cpu.format
             ),
-            // With hwmedia, VideoToolbox decodes these in hardware and hands out IOSurfaces.
-            // shortcut: no bit depth check, lumina labels every IOSurface Nv12 (hwmedia_video.rs);
-            // check P010 here once the provider reports it.
+            // With hwmedia, VideoToolbox decodes these in hardware and hands out IOSurfaces, labelled P010 for 10 bit.
             #[cfg(target_os = "macos")]
             DecodedFrame::MacOS(surface) => assert_eq!(
-                (surface.width, surface.height),
-                (128, 64),
+                (surface.width, surface.height, surface.format),
+                (128, 64, PixelFormat::P010),
                 "profile {profile}"
             ),
+            // Only where DecodedFrame has another variant: on macOS this arm is unreachable (clippy -D warnings).
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "android",
+                all(target_os = "windows", feature = "windows-native-video")
+            ))]
             other => panic!("profile {profile}: expected a cpu frame, got {other:?}"),
         }
         let mut colour: ColourInfo = lumina_video_core::media_decoder::MediaVideoDecoder::open(

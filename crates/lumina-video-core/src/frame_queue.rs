@@ -3621,6 +3621,66 @@ mod tests {
             }
         }
 
+        /// `seconds` of stereo sound at `pts`.
+        fn sound(pts: Duration, seconds: f32) -> crate::audio::AudioSamples {
+            crate::audio::AudioSamples {
+                data: vec![0.5; (seconds * PER_SECOND as f32) as usize],
+                sample_rate: RATE,
+                channels: 2,
+                pts,
+            }
+        }
+
+        /// A gap in the sound's timestamps (a dropout in a local file) keeps the sound queued before it: it plays out
+        /// on the old clock, and the clock moves to the timestamp after the gap when playback gets there. The feed used
+        /// to flush at the gap, dropping up to the ring's worth of unplayed sound.
+        #[test]
+        fn the_sound_before_a_gap_plays_out_before_the_clock_moves() {
+            let mut rig = Rig::new();
+            let ms = Duration::from_millis;
+            rig.handle.start_playback_epoch();
+            rig.feed.write(&sound(ms(1_000), 0.1));
+            rig.feed.write(&sound(ms(1_100), 0.1));
+            // 3.8 s of sound missing.
+            rig.feed.write(&sound(ms(5_000), 0.1));
+            assert_eq!(rig.handle.audio_base_pts(), Some(ms(1_000)));
+            rig.play_seconds(0.15);
+            assert_eq!(
+                rig.handle.position(),
+                ms(1_150),
+                "the sound before the gap, on its own clock"
+            );
+            rig.play_seconds(0.1);
+            assert_eq!(rig.handle.audio_base_pts(), Some(ms(5_000)));
+            assert_eq!(
+                rig.handle.position(),
+                ms(5_050),
+                "50 ms into the sound after the gap"
+            );
+            assert_eq!(
+                rig.feed.fill_level(),
+                PER_SECOND / 20,
+                "nothing dropped: 50 ms of the new sound left"
+            );
+        }
+
+        /// After a long outage the sound before it has long played: the clock moves at once, and the count of
+        /// played sound restarts with it, so it reads the new timestamp, not that plus everything played before.
+        #[test]
+        fn a_gap_after_the_sound_ran_out_moves_the_clock_at_once() {
+            let mut rig = Rig::new();
+            let ms = Duration::from_millis;
+            rig.handle.start_playback_epoch();
+            rig.feed.write(&sound(ms(1_000), 0.1));
+            rig.play_seconds(0.1);
+            // Forty minutes of sound already played on the old clock.
+            rig.handle.add_samples_played(PER_SECOND as u64 * 60 * 40);
+            rig.feed.write(&sound(ms(2_401_000), 0.1));
+            rig.play_seconds(0.05);
+            assert_eq!(rig.handle.audio_base_pts(), Some(ms(2_401_000)));
+            assert_eq!(rig.handle.position(), ms(2_401_050));
+        }
+
         /// Regression: the worker slept 20 ms after each block once the ring was half full, so 24 ms MP3 blocks
         /// outran playback by a fifth. The ring overwrote, its reader skipped half of it each time, and a 30 s clip
         /// ran out of sound at 25.5 s, where the audio clock stopped. Plays 30 s of MP3-sized blocks through

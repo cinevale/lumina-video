@@ -3,7 +3,8 @@ use crate::audio_ring_buffer::{RingBufferMetrics, RingBufferProducer};
 use std::time::Duration;
 
 /// A forward jump this big from the end of one decoded block to the start of the next is sound the demuxer
-/// skipped, as after a network outage: the clock restarts at the new timestamp instead of counting on from the old one.
+/// skipped (a dropout in a file, a network outage): the clock moves to the new timestamp instead of counting on from
+/// the old one, once the sound queued before the jump has played.
 const SKIPPED_SOUND: Duration = Duration::from_millis(500);
 
 pub struct RingFeed {
@@ -48,11 +49,14 @@ impl RingFeed {
             .is_some_and(|end| samples.pts > end + SKIPPED_SOUND)
         {
             tracing::warn!(
-                "Audio jumped from {:?} to {:?}: restarting its clock there",
+                "Audio jumped from {:?} to {:?}: its clock moves there once the sound before has played",
                 self.last_end,
                 samples.pts
             );
-            self.flush();
+            // A full queue of re-bases is a pathological stream: drop the queued sound rather than mistime it.
+            if !self.producer.queue_rebase(samples.pts) {
+                self.flush();
+            }
         }
         self.last_end = Some(samples.pts + block_duration(samples));
         if self.awaiting_first {
@@ -148,7 +152,7 @@ mod tests {
     }
 
     #[test]
-    fn skipped_sound_restarts_the_clock_at_its_timestamp() {
+    fn skipped_sound_moves_the_clock_after_the_sound_before_it() {
         use crate::audio_ring_buffer::ReadSample;
         let (producer, mut consumer) = audio_ring_buffer(RingBufferConfig {
             capacity_samples: 1 << 12,
@@ -156,40 +160,35 @@ mod tests {
         });
         let mut f = RingFeed::new(producer, AudioHandle::new(), 48_000);
         let ms = Duration::from_millis;
-        // Blocks 24 ms apart, then a 100 ms hole (jitter, kept), then 10 s missing (lost to an outage).
+        // Blocks 24 ms apart, then a 100 ms hole (jitter, kept), then 10 s missing (a dropout or an outage).
         for pts in [ms(2_000), ms(2_024), ms(2_124)] {
             f.write(&block(pts, 10));
         }
         assert_eq!(f.handle().audio_base_pts(), Some(ms(2_000)));
         assert_eq!(f.fill_level(), 60);
         f.write(&block(ms(12_384), 10));
-        assert_eq!(f.handle().audio_base_pts(), Some(ms(12_384)));
-        // What was queued before the hole is dropped with the old clock: the device plays on from the new block.
-        assert_eq!(consumer.read_sample(), ReadSample::Flushed);
-        consumer.acknowledge_flush();
+        // Nothing is dropped: the sound before the hole stays queued and keeps its clock until it has played.
+        assert_eq!(f.handle().audio_base_pts(), Some(ms(2_000)));
+        assert_eq!(f.fill_level(), 80);
         let mut got = 0;
+        while got < 60 {
+            assert_eq!(consumer.take_due_rebase(), None, "due after {got} samples");
+            match consumer.read_sample() {
+                ReadSample::Sample(_) => got += 1,
+                other => panic!("{other:?} after {got} samples"),
+            }
+        }
+        assert_eq!(consumer.take_due_rebase(), Some(ms(12_384)));
         while let ReadSample::Sample(_) = consumer.read_sample() {
             got += 1;
         }
-        assert_eq!(got, 20);
-    }
-
-    #[test]
-    fn a_skip_restarts_the_count_of_played_sound_with_the_clock() {
-        let mut f = feed();
-        let ms = Duration::from_millis;
-        f.write(&block(ms(1_000), 10));
-        // Forty minutes of sound already played on the old clock.
-        f.handle().add_samples_played(48_000 * 2 * 60 * 40);
-        f.write(&block(ms(2_401_000), 10));
-        assert_eq!(f.handle().audio_base_pts(), Some(ms(2_401_000)));
-        // Without this, position() would read the new base plus forty minutes until the device sees the flush.
-        assert_eq!(f.handle().samples_played(), 0);
+        assert_eq!(got, 80);
     }
 
     #[test]
     fn long_blocks_back_to_back_are_not_a_skip() {
-        let (producer, _consumer) = audio_ring_buffer(RingBufferConfig {
+        use crate::audio_ring_buffer::ReadSample;
+        let (producer, mut consumer) = audio_ring_buffer(RingBufferConfig {
             capacity_samples: 1 << 18,
             prefill_samples: 0,
         });
@@ -201,9 +200,20 @@ mod tests {
         }
         assert_eq!(f.handle().audio_base_pts(), Some(ms(1_000)));
         assert_eq!(f.fill_level(), 3 * 28_800 * 2);
-        // A real skip after a long block is still one: 10 s missing after the last block's end.
+        // A real skip after a long block is still one: 10 s missing after the last block's end. Its re-base is the
+        // first one due, after all three blocks.
         f.write(&block(ms(12_800), 10));
-        assert_eq!(f.handle().audio_base_pts(), Some(ms(12_800)));
+        while let ReadSample::Sample(_) = consumer.read_sample() {
+            if consumer.take_due_rebase().is_some() {
+                break;
+            }
+        }
+        assert_eq!(
+            f.fill_level(),
+            20,
+            "due after all three blocks, before the new one"
+        );
+        assert_eq!(consumer.take_due_rebase(), None, "taken just above");
     }
 
     #[test]

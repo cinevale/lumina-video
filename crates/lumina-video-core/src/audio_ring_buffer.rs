@@ -86,6 +86,11 @@ struct RingBufferShared {
     rate_changes: [AtomicU64; RATE_QUEUE_LEN],
     rate_head: AtomicUsize,
     rate_tail: AtomicUsize,
+    /// Clock re-bases (a gap in the sound): the write position each applies at, and its timestamp in µs.
+    rebase_positions: [AtomicUsize; RATE_QUEUE_LEN],
+    rebase_pts_us: [AtomicU64; RATE_QUEUE_LEN],
+    rebase_head: AtomicUsize,
+    rebase_tail: AtomicUsize,
 }
 
 const RATE_QUEUE_LEN: usize = 16;
@@ -179,6 +184,10 @@ pub fn audio_ring_buffer(config: RingBufferConfig) -> (RingBufferProducer, RingB
         rate_changes: std::array::from_fn(|_| AtomicU64::new(0)),
         rate_head: AtomicUsize::new(0),
         rate_tail: AtomicUsize::new(0),
+        rebase_positions: std::array::from_fn(|_| AtomicUsize::new(0)),
+        rebase_pts_us: std::array::from_fn(|_| AtomicU64::new(0)),
+        rebase_head: AtomicUsize::new(0),
+        rebase_tail: AtomicUsize::new(0),
     });
 
     (
@@ -232,6 +241,31 @@ impl RingBufferProducer {
             slot.store(pack_rate_change(position, speed), Ordering::Relaxed);
         }
         s.rate_tail.store(tail.wrapping_add(1), Ordering::Release);
+        true
+    }
+
+    /// Queues a clock re-base at the current write position: once the consumer has read everything written before
+    /// it, [`RingBufferConsumer::take_due_rebase`] hands back `pts`, the timestamp of what's written next. False when
+    /// the queue is full.
+    pub fn queue_rebase(&self, pts: std::time::Duration) -> bool {
+        let s = &self.shared;
+        let tail = s.rebase_tail.load(Ordering::Relaxed);
+        let head = s.rebase_head.load(Ordering::Acquire);
+        if tail.wrapping_sub(head) >= RATE_QUEUE_LEN {
+            return false;
+        }
+        let slot = tail % RATE_QUEUE_LEN;
+        let (Some(position), Some(pts_us)) =
+            (s.rebase_positions.get(slot), s.rebase_pts_us.get(slot))
+        else {
+            return false;
+        };
+        position.store(s.write_pos.load(Ordering::Relaxed), Ordering::Relaxed);
+        pts_us.store(
+            u64::try_from(pts.as_micros()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        s.rebase_tail.store(tail.wrapping_add(1), Ordering::Release);
         true
     }
 
@@ -359,6 +393,7 @@ impl RingBufferConsumer {
             if (cutoff.wrapping_sub(rp) as isize) > 0 {
                 s.read_pos.store(cutoff, Ordering::Release);
             }
+            self.drop_rebases_through(cutoff);
             return ReadSample::Flushed;
         }
 
@@ -398,6 +433,45 @@ impl RingBufferConsumer {
     /// Whether the producer reached the end of its input (since the last flush).
     pub fn finished(&self) -> bool {
         self.shared.finished.load(Ordering::Acquire)
+    }
+
+    /// The timestamp of a re-base whose position the reads have reached: everything written before it has been
+    /// read. None while a flush is pending, so a re-base from before a seek never applies after it.
+    pub fn take_due_rebase(&mut self) -> Option<std::time::Duration> {
+        let s = &self.shared;
+        if s.flush_generation.load(Ordering::Acquire) != self.consumer_generation {
+            return None;
+        }
+        let head = s.rebase_head.load(Ordering::Relaxed);
+        if head == s.rebase_tail.load(Ordering::Acquire) {
+            return None;
+        }
+        let slot = head % RATE_QUEUE_LEN;
+        let position = s.rebase_positions.get(slot)?.load(Ordering::Relaxed);
+        let read = s.read_pos.load(Ordering::Relaxed);
+        if (read.wrapping_sub(position) as isize) < 0 {
+            return None;
+        }
+        let pts_us = s.rebase_pts_us.get(slot)?.load(Ordering::Relaxed);
+        s.rebase_head.store(head.wrapping_add(1), Ordering::Release);
+        Some(std::time::Duration::from_micros(pts_us))
+    }
+
+    /// Drops the re-bases queued at or before a flush's cutoff: they belong to the sound the flush discarded.
+    fn drop_rebases_through(&mut self, cutoff: usize) {
+        let s = &self.shared;
+        let mut head = s.rebase_head.load(Ordering::Relaxed);
+        let tail = s.rebase_tail.load(Ordering::Acquire);
+        while head != tail {
+            let Some(position) = s.rebase_positions.get(head % RATE_QUEUE_LEN) else {
+                break;
+            };
+            if (position.load(Ordering::Relaxed).wrapping_sub(cutoff) as isize) > 0 {
+                break;
+            }
+            head = head.wrapping_add(1);
+        }
+        s.rebase_head.store(head, Ordering::Release);
     }
 
     pub fn take_due_rate(&mut self) -> Option<f32> {
@@ -825,5 +899,54 @@ mod tests {
         // New data works fine
         producer.write(&[50.0, 51.0, 52.0, 53.0]);
         assert_eq!(consumer.read_sample(), ReadSample::Sample(50.0));
+    }
+
+    #[test]
+    fn a_rebase_comes_due_when_the_reads_reach_it_and_a_flush_drops_the_stale_ones() {
+        use std::time::Duration;
+        let (producer, mut consumer) = audio_ring_buffer(RingBufferConfig {
+            capacity_samples: 64,
+            prefill_samples: 0,
+        });
+        producer.write(&[0.0; 4]);
+        assert!(producer.queue_rebase(Duration::from_secs(7)));
+        producer.write(&[0.0; 4]);
+        for read in 0..4 {
+            assert_eq!(consumer.take_due_rebase(), None, "due after {read} reads");
+            assert!(matches!(consumer.read_sample(), ReadSample::Sample(_)));
+        }
+        assert_eq!(consumer.take_due_rebase(), Some(Duration::from_secs(7)));
+        assert_eq!(consumer.take_due_rebase(), None);
+
+        // A re-base queued before a seek's flush never applies after it; one queued after the flush does.
+        assert!(producer.queue_rebase(Duration::from_secs(9)));
+        producer.request_flush();
+        assert_eq!(
+            consumer.take_due_rebase(),
+            None,
+            "not while the flush is unread"
+        );
+        producer.write(&[0.0; 2]);
+        assert!(producer.queue_rebase(Duration::from_secs(11)));
+        producer.write(&[0.0; 2]);
+        assert_eq!(consumer.read_sample(), ReadSample::Flushed);
+        consumer.acknowledge_flush();
+        for read in 0..2 {
+            assert_eq!(consumer.take_due_rebase(), None, "due after {read} reads");
+            assert!(matches!(consumer.read_sample(), ReadSample::Sample(_)));
+        }
+        assert_eq!(consumer.take_due_rebase(), Some(Duration::from_secs(11)));
+    }
+
+    #[test]
+    fn a_full_rebase_queue_refuses_more() {
+        let (producer, _consumer) = audio_ring_buffer(RingBufferConfig {
+            capacity_samples: 64,
+            prefill_samples: 0,
+        });
+        for _ in 0..RATE_QUEUE_LEN {
+            assert!(producer.queue_rebase(std::time::Duration::ZERO));
+        }
+        assert!(!producer.queue_rebase(std::time::Duration::ZERO));
     }
 }

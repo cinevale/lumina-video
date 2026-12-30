@@ -55,6 +55,15 @@ impl OutputPump {
             self.flush_pending();
             self.handle.set_speed(speed);
         }
+        // The sound before a gap has been read: the clock moves to the timestamp after it. Like a flush, the count
+        // restarts here, so the clock holds at `pts` for the device delay while that sound leaves the speakers.
+        while let Some(pts) = self.consumer.take_due_rebase() {
+            self.flush_pending();
+            self.consumed = 0;
+            self.reported = 0;
+            self.handle.reset_samples_played();
+            self.handle.set_audio_base_pts(pts);
+        }
     }
 
     pub(crate) fn fill_with<T: Copy>(

@@ -603,6 +603,49 @@ mod cpal_impl {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     use cpal::{FromSample, SampleFormat, SizedSample, I24};
 
+    /// The output device chosen by the app (cpal's stable device id), or `None` for the system's default. New
+    /// streams open on it; a device that's gone falls back to the default.
+    static PREFERRED_OUTPUT: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+
+    /// Chooses the output device new audio streams open on (`None`: the system's default). Streams already
+    /// playing keep theirs.
+    pub fn set_preferred_output_device(id: Option<String>) {
+        // A poisoned lock still holds a whole Option: take it.
+        *PREFERRED_OUTPUT
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = id;
+    }
+
+    /// The output device chosen with [`set_preferred_output_device`].
+    #[must_use]
+    pub fn preferred_output_device() -> Option<String> {
+        PREFERRED_OUTPUT
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The output devices, as (stable id, name), in the host's order. Empty when none can be listed.
+    #[must_use]
+    pub fn output_devices() -> Vec<(String, String)> {
+        let host = cpal::default_host();
+        host.output_devices()
+            .map(|devices| {
+                devices
+                    .filter_map(|d| Some((d.id().ok()?.to_string(), d.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The device new streams open on: the preferred one if it's still there, else the default.
+    fn output_device(host: &cpal::Host) -> Option<cpal::Device> {
+        preferred_output_device()
+            .and_then(|id| id.parse::<cpal::DeviceId>().ok())
+            .and_then(|id| host.device_by_id(&id))
+            .or_else(|| host.default_output_device())
+    }
+
     /// cpal-based audio player backed by a ring buffer.
     pub struct AudioPlayer {
         /// Shared audio handle for volume/mute/position control.
@@ -643,8 +686,7 @@ mod cpal_impl {
 
         pub fn device_max_channels() -> Result<u16, String> {
             let host = cpal::default_host();
-            let device = host
-                .default_output_device()
+            let device = output_device(&host)
                 .ok_or_else(|| "No audio output device available".to_string())?;
             let default = device
                 .default_output_config()
@@ -669,8 +711,7 @@ mod cpal_impl {
             wanted_channels: u16,
         ) -> Result<(Self, RingBufferProducer), String> {
             let host = cpal::default_host();
-            let device = host
-                .default_output_device()
+            let device = output_device(&host)
                 .ok_or_else(|| "No audio output device available".to_string())?;
 
             let supported_config = device
@@ -778,8 +819,7 @@ mod cpal_impl {
         /// Queries the default output device sample rate without creating a stream.
         pub fn query_device_sample_rate() -> Result<u32, String> {
             let host = cpal::default_host();
-            let device = host
-                .default_output_device()
+            let device = output_device(&host)
                 .ok_or_else(|| "No audio output device available".to_string())?;
             let config = device
                 .default_output_config()
@@ -925,6 +965,47 @@ mod cpal_impl {
     }
 
     #[cfg(test)]
+    mod device_tests {
+        use super::*;
+
+        /// The preference is one per process: these tests take turns with it.
+        static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+        #[test]
+        fn a_preferred_device_thats_gone_falls_back_to_the_default() {
+            let _turn = TURN
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let host = cpal::default_host();
+            let Some(default) = host.default_output_device() else {
+                eprintln!("SKIPPED: no output device here");
+                return;
+            };
+            set_preferred_output_device(Some("not-a-device".to_owned()));
+            let picked = output_device(&host).map(|d| d.to_string());
+            set_preferred_output_device(None);
+            assert_eq!(picked, Some(default.to_string()));
+        }
+
+        #[test]
+        fn a_listed_device_is_the_one_picked() {
+            let _turn = TURN
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let host = cpal::default_host();
+            let devices = output_devices();
+            let Some((id, name)) = devices.last().cloned() else {
+                eprintln!("SKIPPED: no output device here");
+                return;
+            };
+            set_preferred_output_device(Some(id));
+            let picked = output_device(&host).map(|d| d.to_string());
+            set_preferred_output_device(None);
+            assert_eq!(picked, Some(name));
+        }
+    }
+
+    #[cfg(test)]
     mod tests {
         use super::*;
 
@@ -991,7 +1072,9 @@ mod placeholder_impl {
     target_os = "windows",
     all(target_os = "linux", feature = "device-audio")
 ))]
-pub use cpal_impl::AudioPlayer;
+pub use cpal_impl::{
+    output_devices, preferred_output_device, set_preferred_output_device, AudioPlayer,
+};
 
 #[cfg(not(any(
     target_os = "macos",
@@ -1000,6 +1083,39 @@ pub use cpal_impl::AudioPlayer;
     all(target_os = "linux", feature = "device-audio")
 )))]
 pub use placeholder_impl::AudioPlayer;
+
+/// No output devices without device audio.
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "android",
+    target_os = "windows",
+    all(target_os = "linux", feature = "device-audio")
+)))]
+#[must_use]
+pub fn output_devices() -> Vec<(String, String)> {
+    Vec::new()
+}
+
+/// Nothing to choose without device audio.
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "android",
+    target_os = "windows",
+    all(target_os = "linux", feature = "device-audio")
+)))]
+pub fn set_preferred_output_device(_id: Option<String>) {}
+
+/// Always the default without device audio.
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "android",
+    target_os = "windows",
+    all(target_os = "linux", feature = "device-audio")
+)))]
+#[must_use]
+pub fn preferred_output_device() -> Option<String> {
+    None
+}
 
 pub fn fill_interleaved<T: Copy>(
     data: &mut [T],

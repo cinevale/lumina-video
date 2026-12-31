@@ -10,12 +10,14 @@
 //!   start and whenever it ran dry (a live stream played some seconds behind its edge).
 //! - **Its state** ([`CacheHandle::state`]): how much is cached behind and ahead of the readers, whether it ended.
 //!
-//! Threads: the network reader is owned by [`Source`], which every reader and the provider's handle share; when the
-//! last reader goes, it's stopped (the demuxer's interrupt makes a blocking read return at once) and joined.
+//! Threads: the network reader is owned by [`Source`], which the provider (one per player) keeps until it's dropped
+//! or opens another source, and every reader shares; then it's stopped (the demuxer's interrupt makes a blocking
+//! read return at once) and joined. A player opens and drops demuxers as it goes (its probe, a decoder reopened):
+//! the source stays cached between them.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -79,14 +81,21 @@ pub struct CachingDemuxerProvider {
 #[derive(Clone)]
 pub struct CacheHandle(Current);
 
-/// The source a provider caches now: its URL, and the source while any reader holds it.
-type Current = Arc<Mutex<Option<(String, Weak<Source>)>>>;
+/// The source a provider caches now, and its URL.
+type Current = Arc<Mutex<Option<(String, Arc<Source>)>>>;
 
 impl CacheHandle {
     /// The state of the source being played, while one is cached.
     pub fn state(&self) -> Option<CacheState> {
-        let source = lock(&self.0).as_ref().and_then(|(_, s)| s.upgrade())?;
-        Some(source.state())
+        lock(&self.0).as_ref().map(|(_, source)| source.state())
+    }
+}
+
+impl Drop for CachingDemuxerProvider {
+    /// The player closing: its source stops (once no reader holds it either).
+    fn drop(&mut self) {
+        let source = lock(&self.current).take();
+        drop(source);
     }
 }
 
@@ -127,12 +136,13 @@ impl DemuxerProvider for CachingDemuxerProvider {
         let existing = lock(&self.current)
             .as_ref()
             .filter(|(at, _)| at == url)
-            .and_then(|(_, source)| source.upgrade());
+            .map(|(_, source)| Arc::clone(source));
         let source = match existing {
             Some(source) => source,
             None => {
                 let source = Source::open(&self.opener, url, self.settings, cancel)?;
-                *lock(&self.current) = Some((url.to_owned(), Arc::downgrade(&source)));
+                // Replaces (and so stops) another source this provider cached.
+                *lock(&self.current) = Some((url.to_owned(), Arc::clone(&source)));
                 source
             }
         };
@@ -152,6 +162,8 @@ struct Entry {
     /// Its time in µs (dts, else pts, in the stream's time base).
     at: i64,
     bytes: u64,
+    /// The bytes pushed before it since the cache started: bytes between two places is a subtraction.
+    offset: u64,
     /// A video keyframe (or, with no video, any packet): where a reader can start.
     entry_point: bool,
 }
@@ -161,6 +173,8 @@ struct Cache {
     /// The sequence number of `entries[0]`.
     first: u64,
     bytes: u64,
+    /// The bytes pushed since the cache started.
+    pushed: u64,
     ended: bool,
     error: Option<String>,
     /// Each reader's next packet, by sequence number.
@@ -179,12 +193,9 @@ impl Cache {
         self.first + self.entries.len() as u64
     }
 
+    /// The slowest reader's place; with none, the start of the cache (so reading ahead stays bounded).
     fn slowest(&self) -> u64 {
-        self.cursors
-            .values()
-            .copied()
-            .min()
-            .unwrap_or_else(|| self.end())
+        self.cursors.values().copied().min().unwrap_or(self.first)
     }
 
     fn at_seq(&self, seq: u64) -> Option<&Entry> {
@@ -224,10 +235,8 @@ impl Cache {
     }
 
     fn bytes_between(&self, from: u64, to: u64) -> u64 {
-        (from..to)
-            .filter_map(|seq| self.at_seq(seq))
-            .map(|e| e.bytes)
-            .sum()
+        let offset = |seq: u64| self.at_seq(seq).map_or(self.pushed, |e| e.offset);
+        offset(to).saturating_sub(offset(from))
     }
 
     fn state(&self) -> CacheState {
@@ -292,6 +301,7 @@ impl Source {
                 entries: VecDeque::new(),
                 first: 0,
                 bytes: 0,
+                pushed: 0,
                 ended: false,
                 error: None,
                 cursors: HashMap::new(),
@@ -401,7 +411,10 @@ fn fill(
                     .map_or_else(|| c.newest_at().unwrap_or(0), |t| ticks_to_micros(t, base));
                 let is_video = video.get(packet.stream).copied().unwrap_or(false);
                 let bytes = packet.bytes().len() as u64;
+                let offset = c.pushed;
+                c.pushed += bytes;
                 c.entries.push_back(Entry {
+                    offset,
                     entry_point: if has_video {
                         is_video && packet.keyframe
                     } else {
@@ -505,7 +518,8 @@ impl Demuxer for Reader {
                     .is_none_or(|a| a.contains(&entry.packet.stream));
                 let packet = wanted.then(|| clone_packet(&entry.packet)).flatten();
                 c.cursors.insert(self.id, cursor);
-                // The filler may be waiting for room.
+                // The back buffer follows the slowest reader (the filler may be waiting for room, adding nothing).
+                c.evict(&self.source.settings);
                 changed.notify_all();
                 if let Some(packet) = packet {
                     return Ok(Some(packet));
@@ -832,23 +846,46 @@ mod tests {
         // The first packet comes only once ten seconds are cached ahead of it.
         assert_eq!(times(&mut reader, 1), vec![0]);
         let state = handle.state().expect("cached");
-        assert!(state.ahead >= Duration::from_secs(10), "{state:?}");
+        // Ten seconds were ahead of that packet; the reader has since taken it (one packet, 40 ms).
+        assert!(
+            state.ahead + Duration::from_millis(40) >= Duration::from_secs(10),
+            "{state:?}"
+        );
         assert!(!state.ended);
     }
 
     #[test]
-    fn dropping_the_last_reader_stops_the_fetch() {
+    fn a_source_stays_cached_between_demuxers_and_goes_with_the_provider() {
         let (provider, counters) = provider(
             None,
             CacheSettings {
-                ahead_bytes: u64::MAX,
+                ahead_bytes: 100_000,
                 ..CacheSettings::default()
             },
         );
         let handle = provider.handle();
-        let reader = provider.open("http://tv/live.ts").expect("open");
-        drop(reader);
-        // The drop joined the filler: nothing can be read after it.
+        // A probe opens and drops a demuxer; the decoders open theirs after: one fetch.
+        drop(provider.open("http://tv/live.ts").expect("probe"));
+        let decoder = provider.open("http://tv/live.ts").expect("open");
+        assert_eq!(counters.opens.load(Ordering::Relaxed), 1, "still cached");
+        assert!(handle.state().is_some());
+        // With no reader at all, reading ahead still stops at its limit.
+        drop(decoder);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while counters.reads.load(Ordering::Relaxed) < 100 {
+            assert!(std::time::Instant::now() < deadline, "filled");
+            std::thread::yield_now();
+        }
+        let until = std::time::Instant::now() + Duration::from_millis(100);
+        while std::time::Instant::now() < until {
+            std::thread::yield_now();
+        }
+        assert!(
+            counters.reads.load(Ordering::Relaxed) <= 101,
+            "bounded with no reader"
+        );
+        // The provider going (the player closing) stops the fetch: its drop joined the filler.
+        drop(provider);
         assert!(handle.state().is_none(), "the source is gone");
         let reads = counters.reads.load(Ordering::Relaxed);
         std::thread::yield_now();

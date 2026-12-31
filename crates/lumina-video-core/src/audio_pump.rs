@@ -94,7 +94,7 @@ impl OutputPump {
                 any_valid |= fill_interleaved(
                     frame,
                     channels,
-                    |s| convert(s * vol),
+                    |s| convert(gain(s, vol)),
                     || self.read_source_sample(),
                 );
             }
@@ -137,14 +137,14 @@ impl OutputPump {
                     (left + right) * 0.5
                 };
                 if let Some(s) = frame.get_mut(0) {
-                    *s = convert(mono * vol);
+                    *s = convert(gain(mono, vol));
                 }
             } else {
                 if let Some(s) = frame.get_mut(0) {
-                    *s = convert(left * vol);
+                    *s = convert(gain(left, vol));
                 }
                 if let Some(s) = frame.get_mut(1) {
-                    *s = convert(right * vol);
+                    *s = convert(gain(right, vol));
                 }
             }
 
@@ -193,5 +193,33 @@ impl OutputPump {
             }
             ReadSample::Empty => None,
         }
+    }
+}
+
+/// A sample at volume `vol`: limited to full scale when amplified (above 1), so an output that doesn't clip
+/// floats itself (and integer formats) never wraps or overflows.
+#[inline]
+fn gain(sample: f32, vol: f32) -> f32 {
+    if vol > 1.0 {
+        (sample * vol).clamp(-1.0, 1.0)
+    } else {
+        sample * vol
+    }
+}
+
+#[cfg(test)]
+mod gain_tests {
+    use super::gain;
+
+    #[test]
+    fn amplified_samples_stop_at_full_scale_and_others_pass_unchanged() {
+        assert!((gain(0.4, 2.0) - 0.8).abs() < f32::EPSILON);
+        assert!((gain(0.8, 2.0) - 1.0).abs() < f32::EPSILON, "limited");
+        assert!(
+            (gain(-0.8, 2.0) + 1.0).abs() < f32::EPSILON,
+            "limited below too"
+        );
+        assert!((gain(0.9, 1.0) - 0.9).abs() < f32::EPSILON);
+        assert!((gain(0.5, 0.5) - 0.25).abs() < f32::EPSILON);
     }
 }

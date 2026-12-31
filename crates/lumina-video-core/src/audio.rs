@@ -51,6 +51,9 @@ impl Default for AudioConfig {
     }
 }
 
+/// The highest volume: twice the source's own level, as VLC allows.
+pub const MAX_VOLUME: u32 = 200;
+
 /// Audio player handle for volume and mute control.
 ///
 /// This is a lightweight handle that can be cloned and shared
@@ -124,14 +127,17 @@ impl AudioHandle {
         }
     }
 
-    /// Returns the current volume (0-100).
+    /// Returns the current volume (0 to [`MAX_VOLUME`]; 100 is the source's own level).
     pub fn volume(&self) -> u32 {
         self.inner.volume.load(Ordering::Relaxed)
     }
 
-    /// Sets the volume (0-100).
+    /// Sets the volume, 0 to [`MAX_VOLUME`] (higher values are taken as the most). Above 100 the sound is
+    /// amplified, as VLC's volume goes up to 200 %: samples are limited to full scale.
     pub fn set_volume(&self, volume: u32) {
-        self.inner.volume.store(volume.min(100), Ordering::Relaxed);
+        self.inner
+            .volume
+            .store(volume.min(MAX_VOLUME), Ordering::Relaxed);
     }
 
     /// Returns whether audio is muted.
@@ -1177,8 +1183,12 @@ mod tests {
         handle.set_volume(50);
         assert_eq!(handle.volume(), 50);
 
-        handle.set_volume(150); // Should clamp to 100
-        assert_eq!(handle.volume(), 100);
+        // Above full, up to MAX_VOLUME (VLC's 200 %).
+        handle.set_volume(150);
+        assert_eq!(handle.volume(), 150);
+        assert!((handle.effective_volume() - 1.5).abs() < f32::EPSILON);
+        handle.set_volume(500);
+        assert_eq!(handle.volume(), MAX_VOLUME);
     }
 
     #[test]

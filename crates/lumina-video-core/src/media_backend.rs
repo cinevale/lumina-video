@@ -162,6 +162,11 @@ pub trait PacketPayload: Send {
     fn bytes(&self) -> &[u8];
     fn as_any(&self) -> &dyn std::any::Any;
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
+    /// A copy for another reader (a cache shares packets between the demuxers of one source); `None` when the
+    /// payload can't be copied.
+    fn clone_payload(&self) -> Option<Box<dyn PacketPayload>> {
+        None
+    }
 }
 
 pub struct Packet {

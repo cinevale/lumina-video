@@ -32,6 +32,7 @@ pub(crate) mod audio_pump;
 pub mod colour;
 pub mod colour_parse;
 pub mod decode_path;
+pub mod demux_cache;
 pub mod display_probe;
 #[cfg(all(
     feature = "ffmpeg",

@@ -229,6 +229,11 @@ impl PacketPayload for FfPacket {
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
+
+    // Reference-counted by FFmpeg: a copy shares the data.
+    fn clone_payload(&self) -> Option<Box<dyn PacketPayload>> {
+        Some(Box::new(FfPacket(self.0.clone())))
+    }
 }
 
 fn ff_packet(packet: &Packet) -> Result<&ffmpeg::Packet, MediaError> {
@@ -450,6 +455,47 @@ fn is_live_tuner_location(location: &str) -> bool {
     })
 }
 
+impl FfmpegDemuxerProvider {
+    /// Opens `url`; `interrupt` returning true makes a blocking open or read return at once (FFmpeg's interrupt
+    /// callback).
+    pub fn open_with_interrupt(
+        &self,
+        url: &str,
+        interrupt: Box<dyn FnMut() -> bool + Send>,
+    ) -> Result<Box<dyn Demuxer>, MediaError> {
+        init()?;
+        let location = input_location(url);
+        let location = location.as_ref();
+        if location.contains('\0') {
+            return Err(MediaError::Open(format!(
+                "Failed to open {url}: embedded NUL"
+            )));
+        }
+        let options = open_dictionary(location, &self.network);
+        let input =
+            ffmpeg::format::input_with_interrupt_and_dictionary(location, interrupt, options)
+                .map_err(|e| MediaError::Open(format!("Failed to open {url}: {e}")))?;
+        let info = container_info(&input);
+        Ok(Box::new(FfmpegDemuxer { input, info }))
+    }
+}
+
+/// A cache for network sources over FFmpeg, opening them with `network` (gpui-video G2): see
+/// [`crate::demux_cache`].
+pub fn caching_provider(
+    network: NetworkOptions,
+    settings: crate::demux_cache::CacheSettings,
+) -> crate::demux_cache::CachingDemuxerProvider {
+    let ffmpeg = FfmpegDemuxerProvider::with_network(network);
+    let opener: Arc<crate::demux_cache::Opener> =
+        Arc::new(move |url, interrupt| ffmpeg.open_with_interrupt(url, interrupt));
+    crate::demux_cache::CachingDemuxerProvider::new(
+        opener,
+        |url| is_network_location(input_location(url).as_ref()),
+        settings,
+    )
+}
+
 impl DemuxerProvider for FfmpegDemuxerProvider {
     fn name(&self) -> &str {
         "ffmpeg"
@@ -464,23 +510,7 @@ impl DemuxerProvider for FfmpegDemuxerProvider {
         url: &str,
         cancel: Arc<AtomicBool>,
     ) -> Result<Box<dyn Demuxer>, MediaError> {
-        init()?;
-        let location = input_location(url);
-        let location = location.as_ref();
-        if location.contains('\0') {
-            return Err(MediaError::Open(format!(
-                "Failed to open {url}: embedded NUL"
-            )));
-        }
-        let options = open_dictionary(location, &self.network);
-        let input = ffmpeg::format::input_with_interrupt_and_dictionary(
-            location,
-            move || cancel.load(Ordering::Acquire),
-            options,
-        )
-        .map_err(|e| MediaError::Open(format!("Failed to open {url}: {e}")))?;
-        let info = container_info(&input);
-        Ok(Box::new(FfmpegDemuxer { input, info }))
+        self.open_with_interrupt(url, Box::new(move || cancel.load(Ordering::Acquire)))
     }
 }
 

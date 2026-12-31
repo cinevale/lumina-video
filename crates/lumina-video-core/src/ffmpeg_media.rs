@@ -18,7 +18,7 @@ use crate::video::{CpuFrame, DecodedFrame, PixelFormat, Plane};
 
 pub fn providers() -> MediaProviders {
     MediaProviders {
-        demuxer: Arc::new(FfmpegDemuxerProvider),
+        demuxer: Arc::new(FfmpegDemuxerProvider::default()),
         hardware_video: Vec::new(),
         software_video: Arc::new(FfmpegVideoProvider),
         audio: Arc::new(FfmpegAudioProvider),
@@ -240,7 +240,117 @@ fn ff_packet(packet: &Packet) -> Result<&ffmpeg::Packet, MediaError> {
         .ok_or_else(|| MediaError::Unsupported("packet does not come from FFmpeg".into()))
 }
 
-pub struct FfmpegDemuxerProvider;
+/// FFmpeg's demuxer, opening what the URL names, with `network` for network locations.
+#[derive(Debug, Clone, Default)]
+pub struct FfmpegDemuxerProvider {
+    /// How network sources are opened.
+    pub network: NetworkOptions,
+}
+
+impl FfmpegDemuxerProvider {
+    /// A demuxer provider opening network sources with `network`.
+    pub fn with_network(network: NetworkOptions) -> Self {
+        Self { network }
+    }
+}
+
+/// How a network source is opened: the request's headers and whether the server's TLS certificate is checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkOptions {
+    /// The `Referer` header (some IPTV servers want one). Line breaks are removed and it's cut to
+    /// [`HEADER_MAX`] bytes.
+    pub referer: Option<String>,
+    /// The `User-Agent` header; as `referer`.
+    pub user_agent: Option<String>,
+    /// Check the server's certificate (on by default). Off only for an open the user asked for, knowing it's
+    /// unchecked ("Open anyway").
+    pub verify_tls: bool,
+}
+
+impl Default for NetworkOptions {
+    fn default() -> Self {
+        Self {
+            referer: None,
+            user_agent: None,
+            verify_tls: true,
+        }
+    }
+}
+
+/// The longest header value sent.
+pub const HEADER_MAX: usize = 500;
+
+/// The protocols a network source may use, and everything it refers to (an HLS playlist's segments and keys): never
+/// `file` or other local ones, so a remote playlist can't make FFmpeg read this computer's files.
+pub const NETWORK_PROTOCOLS: &str = "http,https,tls,tcp,crypto,httpproxy";
+
+/// A header value as sent: line breaks removed (no header injection), cut to [`HEADER_MAX`] bytes on a character
+/// boundary.
+fn header_value(value: &str) -> String {
+    let flat: String = value
+        .chars()
+        .filter(|c| *c != '\r' && *c != '\n' && *c != '\0')
+        .collect();
+    let mut end = flat.len().min(HEADER_MAX);
+    while !flat.is_char_boundary(end) {
+        end -= 1;
+    }
+    flat[..end].to_string()
+}
+
+fn is_web_location(location: &str) -> bool {
+    location.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    })
+}
+
+/// FFmpeg's open options for `location` with `network`: a read timeout, TLS checked or not, the headers and the
+/// protocol whitelist for network locations; probe limits for live tuner streams; nothing for files.
+pub fn open_options(location: &str, network: &NetworkOptions) -> Vec<(&'static str, String)> {
+    let mut options = Vec::new();
+    if is_network_location(location) {
+        options.push(("rw_timeout", NETWORK_READ_TIMEOUT_US.to_string()));
+        options.push(("timeout", NETWORK_READ_TIMEOUT_US.to_string()));
+        options.push((
+            "tls_verify",
+            if network.verify_tls { "1" } else { "0" }.to_string(),
+        ));
+        // Web sources only: rtmp, rtsp or udp sources use their own protocols.
+        if is_web_location(location) {
+            options.push(("protocol_whitelist", NETWORK_PROTOCOLS.to_string()));
+        }
+        if let Some(referer) = network
+            .referer
+            .as_deref()
+            .map(header_value)
+            .filter(|v| !v.is_empty())
+        {
+            options.push(("referer", referer));
+        }
+        if let Some(agent) = network
+            .user_agent
+            .as_deref()
+            .map(header_value)
+            .filter(|v| !v.is_empty())
+        {
+            options.push(("user_agent", agent));
+        }
+    }
+    if is_live_tuner_location(location) {
+        options.push(("analyzeduration", live_analyze_us().to_string()));
+        options.push(("probesize", live_probe_bytes().to_string()));
+    }
+    options
+}
+
+/// [`open_options`] as FFmpeg's dictionary.
+pub fn open_dictionary(location: &str, network: &NetworkOptions) -> ffmpeg::Dictionary<'static> {
+    let mut dictionary = ffmpeg::Dictionary::new();
+    for (key, value) in open_options(location, network) {
+        dictionary.set(key, &value);
+    }
+    dictionary
+}
 
 pub fn video_format(stream: &StreamInfo) -> Option<crate::annexb::VideoFormat> {
     let kind = crate::annexb::NalCodec::of(&stream.codec)?;
@@ -362,15 +472,7 @@ impl DemuxerProvider for FfmpegDemuxerProvider {
                 "Failed to open {url}: embedded NUL"
             )));
         }
-        let mut options = ffmpeg::Dictionary::new();
-        if is_network_location(location) {
-            options.set("rw_timeout", NETWORK_READ_TIMEOUT_US);
-            options.set("timeout", NETWORK_READ_TIMEOUT_US);
-        }
-        if is_live_tuner_location(location) {
-            options.set("analyzeduration", &live_analyze_us().to_string());
-            options.set("probesize", &live_probe_bytes().to_string());
-        }
+        let options = open_dictionary(location, &self.network);
         let input = ffmpeg::format::input_with_interrupt_and_dictionary(
             location,
             move || cancel.load(Ordering::Acquire),
@@ -1347,7 +1449,7 @@ mod tests {
 
     fn video_stream(file: &str) -> StreamInfo {
         let path = format!("{}/tests/fixtures/{file}", env!("CARGO_MANIFEST_DIR"));
-        let demuxer = FfmpegDemuxerProvider.open(&path).expect("open");
+        let demuxer = FfmpegDemuxerProvider::default().open(&path).expect("open");
         let info = demuxer.info().clone();
         info.best(StreamKind::Video).expect("video").clone()
     }
@@ -1382,6 +1484,60 @@ mod tests {
         } else {
             assert_eq!(input_location("file:///tmp/a.mp4"), "/tmp/a.mp4");
         }
+    }
+
+    #[test]
+    fn web_sources_get_checked_tls_the_whitelist_and_clean_headers() {
+        let network = NetworkOptions {
+            referer: Some("http://site.example/\r\nX-Evil: 1".into()),
+            user_agent: Some("é".repeat(400)),
+            verify_tls: true,
+        };
+        let options = open_options("https://tv.example/live.m3u8", &network);
+        let get = |key: &str| {
+            options
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(get("tls_verify").as_deref(), Some("1"));
+        assert_eq!(
+            get("protocol_whitelist").as_deref(),
+            Some(NETWORK_PROTOCOLS)
+        );
+        assert!(
+            !NETWORK_PROTOCOLS.split(',').any(|p| p == "file"),
+            "never local files"
+        );
+        assert_eq!(
+            get("referer").as_deref(),
+            Some("http://site.example/X-Evil: 1"),
+            "no line breaks"
+        );
+        let agent = get("user_agent").expect("sent");
+        assert!(
+            agent.len() <= HEADER_MAX && agent.chars().all(|c| c == 'é'),
+            "cut on a character boundary"
+        );
+        // Open anyway: unchecked, only when asked.
+        let unchecked = NetworkOptions {
+            verify_tls: false,
+            ..NetworkOptions::default()
+        };
+        let options = open_options("https://tv.example/a.ts", &unchecked);
+        assert!(options.contains(&("tls_verify", "0".to_string())));
+        assert!(
+            !options
+                .iter()
+                .any(|(k, _)| *k == "referer" || *k == "user_agent"),
+            "no empty headers"
+        );
+        // Other network protocols keep theirs; files get nothing.
+        assert!(!open_options("rtmp://h/live", &NetworkOptions::default())
+            .iter()
+            .any(|(k, _)| *k == "protocol_whitelist"));
+        assert!(open_options("/tmp/a.mp4", &network).is_empty());
+        assert!(open_options("file:///tmp/a.mp4", &network).is_empty());
     }
 
     #[test]
@@ -1422,7 +1578,7 @@ mod tests {
             }
         });
         let started = std::time::Instant::now();
-        let result = FfmpegDemuxerProvider
+        let result = FfmpegDemuxerProvider::default()
             .open_cancellable(&format!("http://127.0.0.1:{port}/a.mp4"), cancel);
         assert!(result.is_err());
         assert!(
@@ -1462,7 +1618,7 @@ mod tests {
 
     #[test]
     fn an_escaped_nul_in_a_file_url_is_an_open_error_not_a_panic() {
-        let result = FfmpegDemuxerProvider
+        let result = FfmpegDemuxerProvider::default()
             .open_cancellable("file:///tmp/a%00b.mp4", Arc::new(AtomicBool::new(false)));
         assert!(matches!(result, Err(MediaError::Open(_))));
     }

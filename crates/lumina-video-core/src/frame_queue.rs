@@ -555,6 +555,8 @@ fn decode_loop<D: VideoDecoderBackend>(
     let mut playing = false;
     // The decoder reached the end while playing: wait for a seek or play, still playing for everyone else.
     let mut ended = false;
+    // A seek while paused: decode the one frame there, so the picture moves without playing.
+    let mut show_seek = false;
     let mut last_metadata_check = std::time::Instant::now();
     let mut last_position_update = std::time::Instant::now();
 
@@ -697,7 +699,7 @@ fn decode_loop<D: VideoDecoderBackend>(
                 CommandResult::Continue(Some(new_playing)) => {
                     (playing, ended) = (new_playing, false)
                 }
-                CommandResult::Seeking => ended = false,
+                CommandResult::Seeking => (ended, show_seek) = (false, true),
                 CommandResult::Continue(None) => {}
             }
         }
@@ -734,7 +736,7 @@ fn decode_loop<D: VideoDecoderBackend>(
         }
 
         // When paused or at the end, wait for commands
-        if !playing || ended {
+        if (!playing || ended) && !show_seek {
             tracing::info!("decode_loop: PAUSED branch (playing=false), waiting on recv_timeout");
             let cmd = match command_rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(cmd) => cmd,
@@ -745,7 +747,7 @@ fn decode_loop<D: VideoDecoderBackend>(
                 CommandResult::Continue(Some(new_playing)) => {
                     (playing, ended) = (new_playing, false)
                 }
-                CommandResult::Seeking => ended = false,
+                CommandResult::Seeking => (ended, show_seek) = (false, true),
                 CommandResult::Continue(None) => {}
             }
             continue;
@@ -765,6 +767,7 @@ fn decode_loop<D: VideoDecoderBackend>(
         let frame = match decoder.decode_next() {
             Ok(Some(frame)) => frame,
             Ok(None) if decoder.is_eof() => {
+                show_seek = false;
                 frame_queue.set_eos();
                 // Not `playing = false`: a seek from here (Seek leaves play state alone) must decode again.
                 ended = true;
@@ -783,6 +786,7 @@ fn decode_loop<D: VideoDecoderBackend>(
         };
 
         tracing::trace!("Decoded frame at {:?}", frame.pts);
+        show_seek = false;
         if !frame_queue.push(frame) {
             tracing::debug!("Frame rejected by queue (flushing)");
         }
@@ -3384,53 +3388,49 @@ impl Default for FrameScheduler {
 
 #[cfg(test)]
 mod tests {
-    /// Regression: the decode loop treated the end of the stream as a pause, and a seek doesn't change play state,
-    /// so a seek made after the decoder had reached the end (the last frames still showing) decoded nothing and
-    /// the player sat in Buffering for good.
-    #[test]
-    fn a_seek_after_the_end_of_the_stream_decodes_again() {
-        use super::*;
-        use crate::video::{CpuFrame, DecodedFrame, PixelFormat, Plane, VideoError, VideoMetadata};
+    use super::*;
+    use crate::video::{VideoError, VideoMetadata};
 
-        const FRAME: Duration = Duration::from_millis(40);
-        struct Clip {
-            next: u32,
-            frames: u32,
-            metadata: VideoMetadata,
+    const FRAME: Duration = Duration::from_millis(40);
+    struct Clip {
+        next: u32,
+        frames: u32,
+        metadata: VideoMetadata,
+    }
+    impl VideoDecoderBackend for Clip {
+        fn open(_url: &str) -> Result<Self, VideoError> {
+            Err(VideoError::Generic("not opened by URL".into()))
         }
-        impl VideoDecoderBackend for Clip {
-            fn open(_url: &str) -> Result<Self, VideoError> {
-                Err(VideoError::Generic("not opened by URL".into()))
+        fn decode_next(&mut self) -> Result<Option<VideoFrame>, VideoError> {
+            if self.next >= self.frames {
+                return Ok(None);
             }
-            fn decode_next(&mut self) -> Result<Option<VideoFrame>, VideoError> {
-                if self.next >= self.frames {
-                    return Ok(None);
-                }
-                self.next += 1;
-                let plane = Plane {
-                    data: vec![128; 100],
-                    stride: 10,
-                };
-                let cpu = CpuFrame::new(PixelFormat::Yuv420p, 10, 10, vec![plane]);
-                Ok(Some(VideoFrame::new(
-                    FRAME * (self.next - 1),
-                    DecodedFrame::Cpu(cpu),
-                )))
-            }
-            fn seek(&mut self, position: Duration) -> Result<(), VideoError> {
-                self.next =
-                    u32::try_from(position.as_millis() / FRAME.as_millis()).unwrap_or(u32::MAX);
-                Ok(())
-            }
-            fn is_eof(&self) -> bool {
-                self.next >= self.frames
-            }
-            fn metadata(&self) -> &VideoMetadata {
-                &self.metadata
-            }
+            self.next += 1;
+            let plane = Plane {
+                data: vec![128; 100],
+                stride: 10,
+            };
+            let cpu = CpuFrame::new(PixelFormat::Yuv420p, 10, 10, vec![plane]);
+            Ok(Some(VideoFrame::new(
+                FRAME * (self.next - 1),
+                DecodedFrame::Cpu(cpu),
+            )))
         }
+        fn seek(&mut self, position: Duration) -> Result<(), VideoError> {
+            self.next = u32::try_from(position.as_millis() / FRAME.as_millis()).unwrap_or(u32::MAX);
+            Ok(())
+        }
+        fn is_eof(&self) -> bool {
+            self.next >= self.frames
+        }
+        fn metadata(&self) -> &VideoMetadata {
+            &self.metadata
+        }
+    }
 
-        let clip = Clip {
+    /// A 10-frame fake clip, 40 ms a frame, with exact seeks.
+    fn clip() -> Clip {
+        Clip {
             next: 0,
             frames: 10,
             metadata: VideoMetadata {
@@ -3442,7 +3442,41 @@ mod tests {
                 pixel_aspect_ratio: 1.0,
                 start_time: None,
             },
-        };
+        }
+    }
+
+    /// Regression: paused, the decode loop only waited for commands, so a seek while paused decoded nothing and
+    /// the picture stayed on the old frame until play (a player's seek bar, dragged while paused).
+    #[test]
+    fn a_seek_while_paused_decodes_the_frame_there() {
+        let queue = Arc::new(FrameQueue::new(64));
+        let thread = DecodeThread::new(clip(), Arc::clone(&queue));
+        thread.play();
+        assert!(
+            queue.pop_blocking(Duration::from_secs(10)).is_some(),
+            "no frame while playing"
+        );
+        thread.pause();
+        thread.seek(FRAME * 7);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!left.is_zero(), "no frame after a seek while paused");
+            if queue
+                .pop_blocking(left)
+                .is_some_and(|frame| frame.pts == FRAME * 7)
+            {
+                break;
+            }
+        }
+    }
+
+    /// Regression: the decode loop treated the end of the stream as a pause, and a seek doesn't change play state,
+    /// so a seek made after the decoder had reached the end (the last frames still showing) decoded nothing and
+    /// the player sat in Buffering for good.
+    #[test]
+    fn a_seek_after_the_end_of_the_stream_decodes_again() {
+        let clip = clip();
         let queue = Arc::new(FrameQueue::new(64));
         let thread = DecodeThread::new(clip, Arc::clone(&queue));
         thread.play();
@@ -3984,7 +4018,6 @@ mod tests {
         assert_eq!(handle.position(), Duration::from_secs(12));
     }
 
-    use super::*;
     use crate::video::{CpuFrame, DecodedFrame, PixelFormat, Plane};
 
     fn make_test_frame(pts: Duration) -> VideoFrame {

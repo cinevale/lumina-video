@@ -54,6 +54,10 @@ impl Default for AudioConfig {
 /// The highest volume: twice the source's own level, as VLC allows.
 pub const MAX_VOLUME: u32 = 200;
 
+/// The furthest the user's audio delay goes either way: ten seconds (the picture can't run further ahead of the
+/// sound than the frames queued).
+pub const MAX_USER_DELAY_US: i64 = 10_000_000;
+
 /// Audio player handle for volume and mute control.
 ///
 /// This is a lightweight handle that can be cloned and shared
@@ -86,6 +90,9 @@ struct AudioHandleInner {
     /// Used to normalize audio position when comparing against video PTS.
     /// Positive = audio stream starts after video, negative = audio starts before video.
     stream_pts_offset_us: AtomicI64,
+    /// The user's audio delay in microseconds (VLC's): positive plays the sound later than the picture, so the
+    /// picture is chosen by a clock that far ahead of the sound's.
+    user_delay_us: AtomicI64,
     /// Video stream start time (stored as us+1, 0 = not set).
     /// Set by video player after video decoder init.
     video_start_time_us_plus1: AtomicU64,
@@ -116,6 +123,7 @@ impl AudioHandle {
                 channels: AtomicU32::new(2),        // Default stereo
                 audio_base_pts_us_plus1: AtomicU64::new(0),
                 stream_pts_offset_us: AtomicI64::new(0),
+                user_delay_us: AtomicI64::new(0),
                 video_start_time_us_plus1: AtomicU64::new(0),
                 native_position_us: AtomicU64::new(0),
                 audio_stalled: AtomicBool::new(false),
@@ -321,6 +329,17 @@ impl AudioHandle {
     pub fn position_for_sync(&self) -> Duration {
         let raw_pos = self.position();
         let offset_us = self.inner.stream_pts_offset_us.load(Ordering::Relaxed);
+        let delay_us = self.inner.user_delay_us.load(Ordering::Relaxed);
+
+        if delay_us != 0 {
+            // Before the sound starts it stays at zero: the stall checks read zero as "not started".
+            if raw_pos.is_zero() {
+                return raw_pos;
+            }
+            let raw_us = i64::try_from(raw_pos.as_micros()).unwrap_or(i64::MAX);
+            let normalized_us = raw_us.saturating_sub(offset_us).saturating_add(delay_us);
+            return Duration::from_micros(u64::try_from(normalized_us.max(1)).unwrap_or(1));
+        }
 
         if offset_us == 0 {
             return raw_pos;
@@ -330,6 +349,20 @@ impl AudioHandle {
         let raw_us = raw_pos.as_micros() as i64;
         let normalized_us = raw_us - offset_us;
         Duration::from_micros(normalized_us.max(0) as u64)
+    }
+
+    /// Plays the sound `delay` later than the picture (earlier when negative): VLC's audio delay, for a file
+    /// whose sound is out of step. Microseconds, within ±[`MAX_USER_DELAY_US`].
+    pub fn set_user_delay_us(&self, delay_us: i64) {
+        self.inner.user_delay_us.store(
+            delay_us.clamp(-MAX_USER_DELAY_US, MAX_USER_DELAY_US),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// The user's audio delay, in microseconds.
+    pub fn user_delay_us(&self) -> i64 {
+        self.inner.user_delay_us.load(Ordering::Relaxed)
     }
 
     /// Clears the stream PTS offset (for new video).
@@ -1147,6 +1180,28 @@ pub fn fill_interleaved<T: Copy>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_users_audio_delay_moves_the_picture_clock() {
+        let h = AudioHandle::new();
+        h.start_playback_epoch();
+        h.set_native_position(Duration::from_secs(10));
+        assert_eq!(h.position_for_sync(), Duration::from_secs(10));
+        // Sound 0.5 s later: the picture runs half a second ahead of it.
+        h.set_user_delay_us(500_000);
+        assert_eq!(h.position_for_sync(), Duration::from_millis(10_500));
+        h.set_user_delay_us(-2_000_000);
+        assert_eq!(h.position_for_sync(), Duration::from_secs(8));
+        h.set_user_delay_us(-20_000_000);
+        assert_eq!(h.user_delay_us(), -MAX_USER_DELAY_US, "capped");
+        assert_eq!(
+            h.position_for_sync(),
+            Duration::from_micros(1),
+            "never zero while playing"
+        );
+        h.set_user_delay_us(0);
+        assert_eq!(h.position_for_sync(), Duration::from_secs(10));
+    }
 
     #[test]
     fn speed_scales_the_audio_clock() {

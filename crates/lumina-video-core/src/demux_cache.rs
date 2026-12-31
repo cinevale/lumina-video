@@ -133,7 +133,10 @@ impl DemuxerProvider for CachingDemuxerProvider {
         if !(self.is_network)(url) {
             return (self.opener)(url, Box::new(move || cancel.load(Ordering::Acquire)));
         }
-        let existing = lock(&self.current)
+        // Held while opening: a player's demuxers open at the same moment (its probe, its decoder), and the second
+        // must share the first's source, not fetch its own.
+        let mut current = lock(&self.current);
+        let existing = current
             .as_ref()
             .filter(|(at, _)| at == url)
             .map(|(_, source)| Arc::clone(source));
@@ -142,10 +145,11 @@ impl DemuxerProvider for CachingDemuxerProvider {
             None => {
                 let source = Source::open(&self.opener, url, self.settings, cancel)?;
                 // Replaces (and so stops) another source this provider cached.
-                *lock(&self.current) = Some((url.to_owned(), Arc::clone(&source)));
+                *current = Some((url.to_owned(), Arc::clone(&source)));
                 source
             }
         };
+        drop(current);
         Ok(Box::new(Reader::new(source)))
     }
 }
@@ -743,6 +747,30 @@ mod tests {
         // Files aren't cached.
         let _file = provider.open("/films/a.mkv").expect("a file");
         assert_eq!(counters.opens.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn demuxers_opened_at_the_same_moment_share_one_fetch() {
+        let (provider, counters) = provider(Some(250), CacheSettings::default());
+        let provider = Arc::new(provider);
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let opens: Vec<_> = (0..4)
+            .map(|_| {
+                let (provider, barrier) = (Arc::clone(&provider), Arc::clone(&barrier));
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    provider.open("http://tv/a.ts").map(|_| ())
+                })
+            })
+            .collect();
+        for open in opens {
+            open.join().expect("opened").expect("open");
+        }
+        assert_eq!(
+            counters.opens.load(Ordering::Relaxed),
+            1,
+            "one fetch for four demuxers"
+        );
     }
 
     #[test]

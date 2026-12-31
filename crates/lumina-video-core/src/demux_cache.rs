@@ -75,6 +75,8 @@ pub struct CachingDemuxerProvider {
     is_network: IsNetwork,
     settings: CacheSettings,
     current: Current,
+    /// Held while a source opens (see `open_cancellable`).
+    opening: Mutex<()>,
 }
 
 /// Reads a cache's state from outside (the app's LIVE mark and minute bar).
@@ -107,6 +109,7 @@ impl CachingDemuxerProvider {
             is_network,
             settings,
             current: Arc::new(Mutex::new(None)),
+            opening: Mutex::new(()),
         }
     }
 
@@ -133,10 +136,11 @@ impl DemuxerProvider for CachingDemuxerProvider {
         if !(self.is_network)(url) {
             return (self.opener)(url, Box::new(move || cancel.load(Ordering::Acquire)));
         }
-        // Held while opening: a player's demuxers open at the same moment (its probe, its decoder), and the second
-        // must share the first's source, not fetch its own.
-        let mut current = lock(&self.current);
-        let existing = current
+        // One open at a time: a player's demuxers open at the same moment (its probe, its decoder), and the second
+        // must share the first's source, not fetch its own. A lock of its own, so the state (read every frame)
+        // never waits for a network open.
+        let _opening = lock(&self.opening);
+        let existing = lock(&self.current)
             .as_ref()
             .filter(|(at, _)| at == url)
             .map(|(_, source)| Arc::clone(source));
@@ -145,11 +149,10 @@ impl DemuxerProvider for CachingDemuxerProvider {
             None => {
                 let source = Source::open(&self.opener, url, self.settings, cancel)?;
                 // Replaces (and so stops) another source this provider cached.
-                *current = Some((url.to_owned(), Arc::clone(&source)));
+                *lock(&self.current) = Some((url.to_owned(), Arc::clone(&source)));
                 source
             }
         };
-        drop(current);
         Ok(Box::new(Reader::new(source)))
     }
 }
@@ -747,6 +750,39 @@ mod tests {
         // Files aren't cached.
         let _file = provider.open("/films/a.mkv").expect("a file");
         assert_eq!(counters.opens.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn the_state_never_waits_for_a_network_open() {
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let (entered, inside) = std::sync::mpsc::channel::<()>();
+        let (wait, entered) = (Mutex::new(wait), Mutex::new(entered));
+        let opener: Arc<Opener> = Arc::new(move |_url, _interrupt| {
+            // A server that takes its time to answer.
+            let _ = lock(&entered).send(());
+            let _ = lock(&wait).recv();
+            Err(MediaError::Open("gave up".into()))
+        });
+        let provider = Arc::new(CachingDemuxerProvider::new(
+            opener,
+            |_| true,
+            CacheSettings::default(),
+        ));
+        let handle = provider.handle();
+        let opening = {
+            let provider = Arc::clone(&provider);
+            std::thread::spawn(move || provider.open("http://slow/a.ts").map(|_| ()))
+        };
+        // While that open waits, the state answers (nothing cached yet), as the app's every frame asks.
+        inside.recv().unwrap();
+        let asked = std::time::Instant::now();
+        assert!(handle.state().is_none());
+        assert!(
+            asked.elapsed() < Duration::from_millis(100),
+            "answered at once"
+        );
+        release.send(()).unwrap();
+        assert!(opening.join().unwrap().is_err());
     }
 
     #[test]

@@ -400,7 +400,7 @@ pub fn hevc_length_size(extradata: &[u8]) -> Option<usize> {
     }
 }
 
-fn split_nal_units(data: &[u8], length_size: Option<usize>) -> Vec<&[u8]> {
+pub(crate) fn split_nal_units(data: &[u8], length_size: Option<usize>) -> Vec<&[u8]> {
     let mut out = Vec::new();
     match length_size {
         Some(n) if (1..=4).contains(&n) => {

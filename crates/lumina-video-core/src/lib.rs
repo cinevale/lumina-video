@@ -29,6 +29,7 @@ pub mod audio_policy;
     all(target_os = "linux", feature = "device-audio")
 ))]
 pub(crate) mod audio_pump;
+pub(crate) mod captions;
 pub mod colour;
 pub mod colour_parse;
 pub mod decode_path;

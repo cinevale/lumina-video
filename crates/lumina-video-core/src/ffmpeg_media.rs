@@ -240,6 +240,58 @@ impl PacketPayload for FfPacket {
     }
 }
 
+/// The subtitle stream of the closed captions in a video ([`crate::captions`]): CEA-608, times in µs.
+pub(crate) fn caption_stream(index: usize) -> Result<StreamInfo, MediaError> {
+    init()?;
+    let mut params = ffmpeg::codec::Parameters::new();
+    // SAFETY: params owns a freshly allocated AVCodecParameters; codec_type and codec_id are plain fields.
+    unsafe {
+        let p = params.as_mut_ptr();
+        (*p).codec_type = ffi::AVMediaType::AVMEDIA_TYPE_SUBTITLE;
+        (*p).codec_id = ffi::AVCodecID::AV_CODEC_ID_EIA_608;
+    }
+    Ok(StreamInfo {
+        index,
+        kind: StreamKind::Subtitle,
+        codec: "eia_608".into(),
+        extradata: Vec::new(),
+        native: NativeHandle(Some(Arc::new(SharedParameters(Mutex::new(params))))),
+        profile: None,
+        bit_depth: None,
+        language: None,
+        title: Some("Closed captions".into()),
+        default: false,
+        forced: false,
+        hearing_impaired: true,
+        bitmap_subtitle: false,
+        width: 0,
+        height: 0,
+        frame_rate: None,
+        pixel_aspect_ratio: None,
+        channels: 0,
+        sample_rate: 0,
+        bit_rate: 0,
+        time_base: (1, 1_000_000),
+        start_time: None,
+    })
+}
+
+/// A packet of caption bytes for [`caption_stream`], at `pts`.
+pub(crate) fn caption_packet(stream: usize, pts: Duration, bytes: &[u8]) -> Packet {
+    let mut packet = ffmpeg::Packet::copy(bytes);
+    let micros = i64::try_from(pts.as_micros()).unwrap_or(i64::MAX);
+    packet.set_pts(Some(micros));
+    packet.set_dts(Some(micros));
+    Packet {
+        stream,
+        pts: Some(micros),
+        dts: Some(micros),
+        duration: 0,
+        keyframe: true,
+        payload: Box::new(FfPacket(packet)),
+    }
+}
+
 fn ff_packet(packet: &Packet) -> Result<&ffmpeg::Packet, MediaError> {
     packet
         .payload
@@ -1504,22 +1556,52 @@ impl SubtitleDecoderProvider for FfmpegSubtitleProvider {
 
     fn open(&self, stream: &StreamInfo) -> Result<Box<dyn SubtitleDecode>, MediaError> {
         init()?;
-        let context = ffmpeg::codec::context::Context::from_parameters(parameters_of(stream)?)
+        let mut context = ffmpeg::codec::context::Context::from_parameters(parameters_of(stream)?)
             .map_err(|e| MediaError::Open(format!("codec context: {e}")))?;
-        let decoder = context
-            .decoder()
-            .subtitle()
-            .map_err(|e| MediaError::Open(format!("open decoder: {e}")))?;
+        // The packets' clock: decoders that time a cue from several packets (closed captions) need it, and every
+        // subtitle's pts is set from it.
+        // SAFETY: context owns an allocated AVCodecContext not yet opened; pkt_timebase is a plain field.
+        unsafe {
+            (*context.as_mut_ptr()).pkt_timebase = ffi::AVRational {
+                num: stream.time_base.0,
+                den: stream.time_base.1,
+            };
+        }
+        let captions = stream.codec == "eia_608";
+        let opened = if captions {
+            // Live captions: each change of the screen as it happens (otherwise a caption comes out only when the
+            // next one replaces it, seconds after it should show).
+            let mut options = ffmpeg::Dictionary::new();
+            options.set("real_time", "1");
+            let codec = ffmpeg::decoder::find(ffmpeg::codec::Id::EIA_608)
+                .ok_or_else(|| MediaError::Unsupported("no closed caption decoder built".into()))?;
+            context
+                .decoder()
+                .open_as_with(codec, options)
+                .and_then(ffmpeg::codec::decoder::Opened::subtitle)
+        } else {
+            context.decoder().subtitle()
+        };
+        let decoder = opened.map_err(|e| MediaError::Open(format!("open decoder: {e}")))?;
         Ok(Box::new(FfmpegSubtitleDecode {
             decoder,
             time_base: stream.time_base,
+            captions,
         }))
     }
 }
 
+/// A subtitle starts at most this long before the packet that completes it.
+const MAX_CUE_LEAD: Duration = Duration::from_secs(60);
+
+/// A closed caption shows at most this long without a change.
+const MAX_CAPTION: Duration = Duration::from_secs(15);
+
 struct FfmpegSubtitleDecode {
     decoder: ffmpeg::decoder::Subtitle,
     time_base: (i32, i32),
+    /// Closed captions in real time: each cue lasts until the next (an empty cue is a clear).
+    captions: bool,
 }
 
 // SAFETY: the decoder is owned by this value alone and is only used through &mut self.
@@ -1548,12 +1630,28 @@ impl SubtitleDecode for FfmpegSubtitleDecode {
         if !self.decoder.decode(ff, sub).unwrap_or(false) {
             return Ok(Vec::new());
         }
-        let base = packet
+        // The subtitle's own start (µs) when the decoder gives one, else its packet's. A start long before its packet
+        // is a caption joined halfway (FFmpeg's caption decoder then says 0): it's timed from the packet.
+        let at_packet = packet
             .pts
-            .and_then(|p| ticks_to_duration(p, self.time_base))
-            .unwrap_or(Duration::ZERO);
+            .and_then(|p| ticks_to_duration(p, self.time_base));
+        let own = sub
+            .pts()
+            .and_then(|p| u64::try_from(p).ok())
+            .map(Duration::from_micros)
+            .filter(|own| at_packet.is_none_or(|at| at.saturating_sub(*own) < MAX_CUE_LEAD));
+        let joined_halfway = own.is_none() && sub.pts().is_some();
+        // Real-time captions are stamped with the change before; the packet that changed the screen has the time.
+        let base = if self.captions {
+            at_packet.or(own)
+        } else {
+            own.or(at_packet)
+        }
+        .unwrap_or(Duration::ZERO);
         let start = base + Duration::from_millis(sub.start() as u64);
-        let end = if sub.end() > sub.start() {
+        let end = if self.captions {
+            start + MAX_CAPTION
+        } else if sub.end() > sub.start() && !joined_halfway {
             base + Duration::from_millis(sub.end() as u64)
         } else if packet.duration > 0 {
             start
@@ -1573,6 +1671,13 @@ impl SubtitleDecode for FfmpegSubtitleDecode {
                 cues.push(SubtitleCue { start, end, text });
             }
         }
+        if self.captions && cues.is_empty() {
+            cues.push(SubtitleCue {
+                start,
+                end: start,
+                text: String::new(),
+            });
+        }
         Ok(cues)
     }
 }
@@ -1591,13 +1696,18 @@ fn ass_text(line: &str) -> String {
                     chars.next();
                     out.push('\n');
                 }
+                // A hard space: captions indent with them; the indent goes below.
+                Some('h') => {
+                    chars.next();
+                    out.push(' ');
+                }
                 _ => out.push(c),
             },
             c if !in_override => out.push(c),
             _ => {}
         }
     }
-    out
+    out.lines().map(str::trim).collect::<Vec<_>>().join("\n")
 }
 
 #[cfg(test)]
@@ -2079,6 +2189,9 @@ mod tests {
     fn ass_dialogue_text_is_extracted() {
         let line = "0,0,Default,,0,0,0,,{\\i1}Hello\\Nthere{\\i0}";
         assert_eq!(ass_text(line), "Hello\nthere");
+        // Closed captions indent with hard spaces.
+        let caption = "0,0,Default,,0,0,0,,-I don't know!\\N\\h\\h\\h-I don't";
+        assert_eq!(ass_text(caption), "-I don't know!\n-I don't");
     }
 
     #[test]

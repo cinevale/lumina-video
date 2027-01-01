@@ -366,6 +366,10 @@ pub struct MediaVideoDecoder {
     /// never shows), and at the start it can read ahead of the picture by a file's pre-roll.
     rate_from: Option<(Instant, Duration)>,
     waited: bool,
+    /// Closed captions in the video: their subtitle stream once some showed up (an index past the container's),
+    /// and, while it's the one chosen, their bytes waiting for their frame to come out.
+    caption_stream: Option<StreamInfo>,
+    captions: crate::captions::Reorder,
     pending: Option<VideoFrame>,
     anchor: Option<(Instant, Duration)>,
     /// The last frame pacing released, to spot a jump in the timestamps.
@@ -575,6 +579,8 @@ impl MediaVideoDecoder {
             catch_up: false,
             rate_from: None,
             waited: false,
+            caption_stream: None,
+            captions: crate::captions::Reorder::default(),
             pending: None,
             anchor: None,
             released_pts: None,
@@ -783,6 +789,97 @@ impl MediaVideoDecoder {
         Ok(())
     }
 
+    /// Closed captions in a video packet: the first ones list the captions as a subtitle track; while that track is
+    /// chosen, they wait for their frame (packets come in decode order, captions play in display order).
+    fn note_captions(&mut self, packet: &Packet) {
+        let codec = self.video.codec.as_str();
+        if codec != "h264" && codec != "hevc" {
+            return;
+        }
+        let chosen = match &self.caption_stream {
+            Some(c) => self.selected_subtitle_stream() == Some(c.index),
+            None => false,
+        };
+        if self.caption_stream.is_some() && !chosen {
+            return;
+        }
+        let length = if codec == "h264" {
+            crate::captions::h264_length_size(&self.video.extradata)
+        } else {
+            crate::colour_parse::hevc_length_size(&self.video.extradata)
+        };
+        let cc = crate::captions::cc_data(packet.bytes(), codec, length);
+        if cc.is_empty() {
+            return;
+        }
+        if self.caption_stream.is_none() {
+            if crate::captions::has_608(&cc) {
+                self.add_caption_track();
+            }
+            return;
+        }
+        if let Some(at) = packet
+            .pts
+            .and_then(|t| ticks_to_duration(t, self.video.time_base))
+        {
+            self.captions.push(at, cc);
+        }
+    }
+
+    #[cfg(all(
+        feature = "ffmpeg",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    fn add_caption_track(&mut self) {
+        let index = self.info.streams.len();
+        match crate::ffmpeg_media::caption_stream(index) {
+            Ok(stream) => {
+                tracing::info!("closed captions in the video: listed as a subtitle track");
+                self.subtitle_streams.push(index);
+                self.caption_stream = Some(stream);
+                self.media.update(|m| {
+                    let track = m.subtitle_tracks.len() as u32;
+                    m.subtitle_tracks.push(SubtitleTrackInfo {
+                        index: track,
+                        id: index.to_string(),
+                        language: None,
+                        title: Some("Closed captions".into()),
+                        codec: Some("eia_608".into()),
+                        kind: SubtitleKind::Text,
+                        forced: false,
+                        sdh: true,
+                        default: false,
+                    });
+                });
+            }
+            Err(e) => tracing::debug!("closed captions: {e}"),
+        }
+    }
+
+    #[cfg(not(all(
+        feature = "ffmpeg",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    )))]
+    fn add_caption_track(&mut self) {}
+
+    /// The captions of every frame up to the one coming out (at `shown`) go to the caption decoder.
+    fn flush_captions(&mut self, shown: Duration) {
+        #[cfg(all(
+            feature = "ffmpeg",
+            any(target_os = "linux", target_os = "macos", target_os = "windows")
+        ))]
+        if let Some(index) = self.caption_stream.as_ref().map(|c| c.index) {
+            for (at, bytes) in self.captions.up_to(shown) {
+                self.subtitle_packet(&crate::ffmpeg_media::caption_packet(index, at, &bytes));
+            }
+        }
+        #[cfg(not(all(
+            feature = "ffmpeg",
+            any(target_os = "linux", target_os = "macos", target_os = "windows")
+        )))]
+        let _ = shown;
+    }
+
     fn subtitle_packet(&mut self, packet: &Packet) {
         let Some(wanted) = self.selected_subtitle_stream() else {
             return;
@@ -791,7 +888,8 @@ impl MediaVideoDecoder {
             return;
         }
         if self.subtitle.as_ref().is_none_or(|(i, _)| *i != wanted) {
-            let Some(stream) = self.info.streams.get(wanted) else {
+            let caption = self.caption_stream.as_ref().filter(|c| c.index == wanted);
+            let Some(stream) = caption.or_else(|| self.info.streams.get(wanted)) else {
                 return;
             };
             match self.providers.subtitle.open(stream) {
@@ -806,8 +904,20 @@ impl MediaVideoDecoder {
             return;
         };
         let id = wanted.to_string();
+        let captions = self
+            .caption_stream
+            .as_ref()
+            .is_some_and(|c| c.index == wanted);
         if let Ok(cues) = dec.decode(packet) {
             for cue in cues {
+                if captions {
+                    // Live captions: a change (or a clear, with no text) ends what was showing.
+                    self.media
+                        .end_cues_at(cue.start.saturating_sub(self.origin), Some(&id));
+                    if cue.text.is_empty() {
+                        continue;
+                    }
+                }
                 self.media.push_cue(EmbeddedCue {
                     start: cue.start.saturating_sub(self.origin),
                     end: cue.end.saturating_sub(self.origin),
@@ -952,6 +1062,7 @@ impl MediaVideoDecoder {
         self.apply_active_streams()?;
         if let Some(p) = self.held.take() {
             self.note_hdr10_plus(&p);
+            self.note_captions(&p);
             if let Err(e) = self.decoder.send(&p) {
                 tracing::debug!("video packet rejected: {e}");
             }
@@ -983,6 +1094,7 @@ impl MediaVideoDecoder {
         self.hdr10_plus_by_pts.clear();
         self.last_side.hdr10_plus = None;
         self.media.clear_cues();
+        self.captions.clear();
         Ok(())
     }
 
@@ -1115,6 +1227,7 @@ impl MediaVideoDecoder {
                     self.hardware_errors = 0;
                     self.hardware_silent_packets = 0;
                     frame.side.hdr10_plus = self.hdr10_plus_by_pts.remove(&frame.pts);
+                    self.flush_captions(frame.pts);
                     let pts = frame.pts.saturating_sub(self.origin);
                     if let Some(target) = self.discard_until {
                         if pts < target || (pts <= target && self.last_pts.is_some()) {
@@ -1160,6 +1273,7 @@ impl MediaVideoDecoder {
                         Some(p) if p.stream == self.video.index => {
                             self.catch_up = false;
                             self.note_hdr10_plus(&p);
+                            self.note_captions(&p);
                             if let Err(e) = self.decoder.send(&p) {
                                 tracing::debug!("video packet rejected: {e}");
                             }

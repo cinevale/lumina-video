@@ -470,3 +470,24 @@ fn the_automatic_quality_goes_up_on_a_live_stream() {
     }
     eprintln!("now at {}p", decoder.metadata().height);
 }
+
+/// A reader's own cancel (a recording stopped) ends its reads at once; the player's reader plays on.
+#[test]
+fn a_cancelled_reader_ends_and_the_player_reads_on() {
+    let Some(dir) = fixture() else { return };
+    let server = serve(dir, Duration::ZERO, true);
+    let provider = provider();
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let mut video = provider.open(&server.url).expect("open");
+    let mut recorder = provider
+        .open_cancellable(&server.url, std::sync::Arc::clone(&cancel))
+        .expect("open again");
+    video.set_active_streams(&[0]).unwrap();
+    assert!(recorder.read().expect("read").is_some());
+    cancel.store(true, Ordering::Release);
+    assert!(
+        recorder.read().expect("read").is_none(),
+        "cancelled: the end, packets or not"
+    );
+    read_until(&mut *video, "the player's packets", |_, _, _| true);
+}

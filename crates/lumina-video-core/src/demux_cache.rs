@@ -178,13 +178,13 @@ impl DemuxerProvider for CachingDemuxerProvider {
         let source = match existing {
             Some(source) => source,
             None => {
-                let source = Source::open(&self.opener, url, self.settings, cancel)?;
+                let source = Source::open(&self.opener, url, self.settings, Arc::clone(&cancel))?;
                 // Replaces (and so stops) another source this provider cached.
                 *lock(&self.current) = Some((url.to_owned(), Arc::clone(&source)));
                 source
             }
         };
-        Ok(Box::new(Reader::new(source)))
+        Ok(Box::new(Reader::new(source, cancel)))
     }
 }
 
@@ -484,10 +484,12 @@ struct Reader {
     active: Option<Vec<usize>>,
     /// Waiting for the cushion before going on (at the start, and after running dry).
     cushion: bool,
+    /// Its open's cancel flag: set, a read (or a seek waiting for the source) ends at once, for this reader only.
+    cancel: Arc<AtomicBool>,
 }
 
 impl Reader {
-    fn new(source: Arc<Source>) -> Self {
+    fn new(source: Arc<Source>, cancel: Arc<AtomicBool>) -> Self {
         let id = {
             let mut c = lock(&source.shared.0);
             let id = c.next_reader;
@@ -503,7 +505,12 @@ impl Reader {
             id,
             active: None,
             cushion,
+            cancel,
         }
+    }
+
+    fn stopped(&self) -> bool {
+        self.source.stop.load(Ordering::Acquire) || self.cancel.load(Ordering::Acquire)
     }
 }
 
@@ -525,7 +532,7 @@ impl Demuxer for Reader {
             i64::try_from(self.source.settings.cushion.as_micros()).unwrap_or(i64::MAX);
         let mut c = lock(cache);
         loop {
-            if self.source.stop.load(Ordering::Acquire) {
+            if self.stopped() {
                 return Ok(None);
             }
             let mut cursor = c
@@ -608,7 +615,7 @@ impl Demuxer for Reader {
             c.last_seek = Some(target);
             let asked = c.generation;
             changed.notify_all();
-            while c.generation == asked && !self.source.stop.load(Ordering::Acquire) {
+            while c.generation == asked && !self.stopped() {
                 c = changed
                     .wait_timeout(c, WAIT)
                     .map_or_else(|e| e.into_inner().0, |r| r.0);
@@ -765,6 +772,31 @@ mod tests {
             .filter_map(|_| reader.read().ok().flatten())
             .filter_map(|p| p.pts)
             .collect()
+    }
+
+    /// A reader's own cancel (a recording stopped) ends its reads at once, even while a live stream has nothing new,
+    /// and the other readers of the source read on.
+    #[test]
+    fn a_cancelled_reader_ends_and_the_others_read_on() {
+        let (provider, _) = provider(None, CacheSettings::default());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut recorder = provider
+            .open_cancellable("http://tv/live.ts", Arc::clone(&cancel))
+            .expect("open");
+        let mut video = provider.open("http://tv/live.ts").expect("open again");
+        assert!(recorder.read().expect("read").is_some());
+        cancel.store(true, Ordering::Release);
+        assert!(
+            recorder.read().expect("read").is_none(),
+            "cancelled: the end, packets or not"
+        );
+        assert!(recorder.seek(Duration::from_secs(3_600)).is_ok());
+        assert!(recorder.read().expect("read").is_none());
+        assert_eq!(
+            times(&mut video, 3).len(),
+            3,
+            "the player's reader reads on"
+        );
     }
 
     #[test]

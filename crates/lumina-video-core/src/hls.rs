@@ -798,6 +798,7 @@ struct Pipe {
     offsets: Arc<Mutex<Vec<(u64, u64)>>>,
     next: Next,
     stop: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
 }
 
 enum Step {
@@ -859,7 +860,10 @@ impl std::io::Read for Pipe {
             let mut seq = if self.started { self.seq + 1 } else { self.seq };
             let mut state = lock(&self.shared.state);
             let step = loop {
-                if self.stop.load(Ordering::Acquire) || self.shared.stop.load(Ordering::Acquire) {
+                if self.stop.load(Ordering::Acquire)
+                    || self.cancel.load(Ordering::Acquire)
+                    || self.shared.stop.load(Ordering::Acquire)
+                {
                     return Err(std::io::Error::other("stopped"));
                 }
                 if let Some(e) = &state.error {
@@ -928,10 +932,12 @@ pub(crate) struct Reader {
     dedupe: HashMap<usize, i64>,
     last: HashMap<usize, i64>,
     stop: Arc<AtomicBool>,
+    /// Its open's cancel flag: set, a read waiting for a segment ends at once (this reader only).
+    cancel: Arc<AtomicBool>,
 }
 
 impl Reader {
-    fn new(session: Arc<Session>) -> Self {
+    fn new(session: Arc<Session>, cancel: Arc<AtomicBool>) -> Self {
         let id = {
             let mut state = lock(&session.shared.state);
             let id = state.next_reader;
@@ -948,6 +954,7 @@ impl Reader {
             dedupe: HashMap::new(),
             last: HashMap::new(),
             stop: Arc::new(AtomicBool::new(false)),
+            cancel,
         }
     }
 
@@ -977,6 +984,7 @@ impl Reader {
             offsets: Arc::clone(&offsets),
             next: Arc::clone(&next),
             stop: Arc::clone(&self.stop),
+            cancel: Arc::clone(&self.cancel),
         };
         let stream = TsStream::open(pipe, Arc::clone(&self.stop))?;
         let n = self.session.variants;
@@ -1051,6 +1059,9 @@ impl Demuxer for Reader {
 
     fn read(&mut self) -> Result<Option<Packet>, MediaError> {
         loop {
+            if self.cancel.load(Ordering::Acquire) {
+                return Ok(None);
+            }
             if self.session.shared.stop.load(Ordering::Acquire) {
                 return Ok(None);
             }
@@ -1087,6 +1098,7 @@ impl Demuxer for Reader {
                 }
                 Err(e) => {
                     if self.stop.load(Ordering::Acquire)
+                        || self.cancel.load(Ordering::Acquire)
                         || self.session.shared.stop.load(Ordering::Acquire)
                     {
                         return Ok(None);
@@ -1216,7 +1228,7 @@ impl Engine {
                 }
             }
         };
-        Some(Ok(Box::new(Reader::new(session))))
+        Some(Ok(Box::new(Reader::new(session, Arc::clone(cancel)))))
     }
 }
 

@@ -292,6 +292,18 @@ pub(crate) fn caption_packet(stream: usize, pts: Duration, bytes: &[u8]) -> Pack
     }
 }
 
+/// The FFmpeg packet behind a packet from one of lumina's FFmpeg demuxers (the cache's and the HLS engine's too), to
+/// remux it (recording what the player reads); `None` for a packet from elsewhere.
+pub fn ffmpeg_packet(packet: &Packet) -> Option<&ffmpeg::Packet> {
+    ff_packet(packet).ok()
+}
+
+/// The FFmpeg parameters of a stream from one of lumina's FFmpeg demuxers, to set up a muxer's stream; `None` for a
+/// stream from elsewhere.
+pub fn ffmpeg_parameters(stream: &StreamInfo) -> Option<ffmpeg::codec::Parameters> {
+    parameters_of(stream).ok()
+}
+
 fn ff_packet(packet: &Packet) -> Result<&ffmpeg::Packet, MediaError> {
     packet
         .payload

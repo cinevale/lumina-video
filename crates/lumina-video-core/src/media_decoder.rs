@@ -341,6 +341,8 @@ pub struct MediaVideoDecoder {
     released_pts: Option<Duration>,
     speed: f32,
     paced: bool,
+    /// The sound's clock, once its worker starts (empty without sound): with it running, pacing follows it.
+    clock: Arc<std::sync::OnceLock<crate::audio::AudioHandle>>,
 }
 
 const PACING_LEAD: Duration = Duration::from_millis(300);
@@ -367,15 +369,23 @@ fn pacing_anchor(
     }
 }
 
+/// How long a frame waits before release: until it's within [`PACING_LEAD`] (at the playback speed) of the sound's
+/// clock while that runs, which is what the picture follows; otherwise the same on the wall clock from `anchor`.
 fn pacing_wait(
     anchor: Option<(Instant, Duration)>,
+    clock: Option<Duration>,
     pts: Duration,
     speed: f32,
     now: Instant,
 ) -> Option<Duration> {
+    let speed = speed.max(0.01);
+    if let Some(clock) = clock.filter(|c| !c.is_zero()) {
+        let ahead = pts.saturating_sub(clock.saturating_add(PACING_LEAD.mul_f32(speed)));
+        return (!ahead.is_zero()).then(|| ahead.div_f32(speed));
+    }
     let (wall, base) = anchor?;
     let media_ahead = pts.saturating_sub(base);
-    let due = wall + media_ahead.div_f32(speed.max(0.01));
+    let due = wall + media_ahead.div_f32(speed);
     let release_at = due.checked_sub(PACING_LEAD).unwrap_or(wall);
     release_at
         .checked_duration_since(now)
@@ -494,6 +504,7 @@ impl MediaVideoDecoder {
             released_pts: None,
             speed: 1.0,
             paced: false,
+            clock: Arc::default(),
         })
     }
 
@@ -735,6 +746,14 @@ impl MediaVideoDecoder {
         self
     }
 
+    /// Paced by the sound's clock once `clock` is set (the player sets it when its sound starts), by the wall clock
+    /// until then or without sound.
+    pub fn paced_by(mut self, clock: Arc<std::sync::OnceLock<crate::audio::AudioHandle>>) -> Self {
+        self.paced = true;
+        self.clock = clock;
+        self
+    }
+
     pub fn without_software_fallback(mut self) -> Self {
         self.software_fallback = false;
         self
@@ -746,7 +765,11 @@ impl MediaVideoDecoder {
         }
         let now = Instant::now();
         self.anchor = pacing_anchor(self.anchor, self.released_pts, frame.pts, now);
-        match pacing_wait(self.anchor, frame.pts, self.speed, now) {
+        let clock = self
+            .clock
+            .get()
+            .map(crate::audio::AudioHandle::position_for_sync);
+        match pacing_wait(self.anchor, clock, frame.pts, self.speed, now) {
             Some(wait) => {
                 std::thread::sleep(wait.min(PACING_SLICE));
                 self.pending = Some(frame);
@@ -2346,12 +2369,12 @@ mod tests {
     fn pacing_waits_until_the_frame_is_nearly_due() {
         let t0 = Instant::now();
         let anchor = Some((t0, Duration::from_secs(10)));
-        assert!(pacing_wait(None, Duration::from_secs(11), 1.0, t0).is_none());
-        let wait = pacing_wait(anchor, Duration::from_millis(11_000), 1.0, t0).unwrap();
+        assert!(pacing_wait(None, None, Duration::from_secs(11), 1.0, t0).is_none());
+        let wait = pacing_wait(anchor, None, Duration::from_millis(11_000), 1.0, t0).unwrap();
         assert!(wait > Duration::from_millis(650) && wait <= Duration::from_millis(700));
-        assert!(pacing_wait(anchor, Duration::from_millis(10_200), 1.0, t0).is_none());
+        assert!(pacing_wait(anchor, None, Duration::from_millis(10_200), 1.0, t0).is_none());
         let later = t0 + Duration::from_millis(800);
-        assert!(pacing_wait(anchor, Duration::from_millis(11_000), 1.0, later).is_none());
+        assert!(pacing_wait(anchor, None, Duration::from_millis(11_000), 1.0, later).is_none());
     }
 
     /// A 5 s hole in the timestamps (a dropout in a TS file) used to hold the next frame back for 5 s, emptying the
@@ -2370,7 +2393,7 @@ mod tests {
         // A hole from 5 s to 10 s: pacing restarts at the frame after it, which is due now.
         let restarted = pacing_anchor(anchor, Some(ms(5_000)), ms(10_000), later);
         assert_eq!(restarted, Some((later, ms(10_000))));
-        assert_eq!(pacing_wait(restarted, ms(10_000), 1.0, later), None);
+        assert_eq!(pacing_wait(restarted, None, ms(10_000), 1.0, later), None);
         // A seek back or a small gap keeps it; the first frame sets it.
         assert_eq!(
             pacing_anchor(anchor, Some(ms(5_000)), ms(5_400), later),
@@ -2379,12 +2402,37 @@ mod tests {
         assert_eq!(pacing_anchor(None, None, ms(7), t0), Some((t0, ms(7))));
     }
 
+    /// Regression: pacing followed its own wall clock, restarted at each speed change, while the sound changed speed
+    /// only once what was queued at the old speed had played (about 200 ms). Leaving 4x, that sound carried 800 ms
+    /// of media while the decoder moved at 1x, and its 300 ms lead never caught up: the picture stayed over half a
+    /// second behind the sound (and a sound card's clock drifting from the wall would do the same over a film). With
+    /// the sound's clock running, frames are released by it.
+    #[test]
+    fn with_sound_pacing_follows_the_sound_not_the_wall() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        // Restarted at 14.0 s by a speed change, but the sound has since moved on to 14.6 s.
+        let anchor = Some((t0, ms(14_000)));
+        let clock = Some(ms(14_600));
+        assert_eq!(
+            pacing_wait(anchor, clock, ms(14_800), 1.0, t0),
+            None,
+            "a frame due with the sound was held back by the wall clock"
+        );
+        // Still capped ahead of the sound: 300 ms of lead at the playback speed.
+        let wait = pacing_wait(anchor, clock, ms(15_600), 1.0, t0).unwrap();
+        assert!(wait > ms(650) && wait <= ms(700), "{wait:?}");
+        assert!(pacing_wait(anchor, clock, ms(15_600), 4.0, t0).is_none());
+        // Before the sound starts (a zero clock), the wall clock paces.
+        assert!(pacing_wait(anchor, Some(Duration::ZERO), ms(15_000), 1.0, t0).is_some());
+    }
+
     #[test]
     fn pacing_scales_with_speed() {
         let t0 = Instant::now();
         let anchor = Some((t0, Duration::ZERO));
-        let normal = pacing_wait(anchor, Duration::from_secs(4), 1.0, t0).unwrap();
-        let double = pacing_wait(anchor, Duration::from_secs(4), 2.0, t0).unwrap();
+        let normal = pacing_wait(anchor, None, Duration::from_secs(4), 1.0, t0).unwrap();
+        let double = pacing_wait(anchor, None, Duration::from_secs(4), 2.0, t0).unwrap();
         assert!(double < normal);
         assert!(double > Duration::from_millis(1600) && double <= Duration::from_millis(1700));
     }

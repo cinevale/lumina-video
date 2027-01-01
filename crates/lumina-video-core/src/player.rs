@@ -163,6 +163,9 @@ pub struct CorePlayer {
     /// Background thread for async initialization
     init_thread: Option<std::thread::JoinHandle<()>>,
     init_cancel: Arc<std::sync::atomic::AtomicBool>,
+    /// The sound's clock for the decoder's pacing: set once the audio worker starts, so the picture is decoded ahead
+    /// of the clock it follows rather than of the wall.
+    pacing_clock: Arc<std::sync::OnceLock<AudioHandle>>,
     /// Promise for async initialization result
     init_promise: Option<Promise<Result<Box<dyn VideoDecoderBackend + Send>, VideoError>>>,
     /// Android player ID for multi-player frame isolation
@@ -217,6 +220,7 @@ impl CorePlayer {
             url: url.into(),
             init_thread: None,
             init_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            pacing_clock: Arc::default(),
             init_promise: None,
             #[cfg(target_os = "android")]
             android_player_id: 0,
@@ -292,6 +296,7 @@ impl CorePlayer {
             url: url.into(),
             init_thread: None,
             init_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            pacing_clock: Arc::default(),
             init_promise: None,
             #[cfg(target_os = "android")]
             android_player_id: 0,
@@ -341,8 +346,9 @@ impl CorePlayer {
         let url = self.url.clone();
         let init_cancel = Arc::clone(&self.init_cancel);
         let providers = self.providers.clone();
+        let pacing_clock = Arc::clone(&self.pacing_clock);
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let _ = (&init_cancel, &providers);
+        let _ = (&init_cancel, &providers, &pacing_clock);
         let (sender, promise) = Promise::new();
         self.init_promise = Some(promise);
 
@@ -393,7 +399,9 @@ impl CorePlayer {
                         ffmpeg_requested(std::env::var("LUMINA_VIDEO_BACKEND").ok().as_deref()),
                         Arc::clone(&init_cancel),
                     )
-                    .map(|d| Box::new(d.paced()) as Box<dyn VideoDecoderBackend + Send>),
+                    .map(|d| {
+                        Box::new(d.paced_by(pacing_clock)) as Box<dyn VideoDecoderBackend + Send>
+                    }),
                     None => Err(VideoError::DecoderInit(
                         "no media backend is built, enable the ffmpeg feature".to_string(),
                     )),
@@ -551,6 +559,8 @@ impl CorePlayer {
                         transfer_gain(&self.audio_handle, &audio_thread.handle());
                         self.audio_handle = audio_thread.handle();
                         self.scheduler.set_audio_handle(self.audio_handle.clone());
+                        // Set once: initialisation runs once per player, so a second set can't happen.
+                        let _ = self.pacing_clock.set(self.audio_handle.clone());
                         tracing::info!("FFmpeg audio playback initialized for {}", self.url);
                         self.audio_thread = Some(audio_thread);
                     }

@@ -134,6 +134,13 @@ impl MacOSGpuSurface {
         self
     }
 
+    /// A CPU copy of the decoder's `CVPixelBuffer` (NV12 and P010: the luma plane, then the interleaved chroma;
+    /// BGRA: one plane), for a snapshot of a frame that carries no CPU copy. `None` without a pixel buffer, or when
+    /// it can't be locked. Blocking (a copy of the frame): not for every frame.
+    pub fn read_planes(&self) -> Option<Vec<Plane>> {
+        pixel_buffer_planes(self.pixel_buffer.as_deref()?)
+    }
+
     /// The decoder's own `CVPixelBuffer`, if the frame came as one. Holding a clone keeps the frame (and its place in
     /// the decoder's pool) until it's dropped.
     pub fn pixel_buffer(
@@ -144,6 +151,113 @@ impl MacOSGpuSurface {
 
     pub fn owner(&self) -> Arc<dyn std::any::Any + Send + Sync> {
         Arc::clone(&self._owner)
+    }
+}
+
+/// Copies a `CVPixelBuffer`'s planes (or its one plane, when it isn't planar), locked read-only for the copy.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub fn pixel_buffer_planes(buffer: &objc2_core_video::CVPixelBuffer) -> Option<Vec<Plane>> {
+    use objc2_core_video::{
+        CVPixelBufferGetBaseAddress, CVPixelBufferGetBaseAddressOfPlane,
+        CVPixelBufferGetBytesPerRow, CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeight,
+        CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPlaneCount, CVPixelBufferLockBaseAddress,
+        CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
+    };
+    // SAFETY: `buffer` is a live CVPixelBuffer (borrowed, so retained by the caller); the lock keeps its base
+    // addresses valid until the unlock below.
+    if unsafe { CVPixelBufferLockBaseAddress(buffer, CVPixelBufferLockFlags::ReadOnly) } != 0 {
+        return None;
+    }
+    let count = CVPixelBufferGetPlaneCount(buffer);
+    let layout: Vec<_> = if count == 0 {
+        vec![(
+            CVPixelBufferGetBaseAddress(buffer),
+            CVPixelBufferGetBytesPerRow(buffer),
+            CVPixelBufferGetHeight(buffer),
+        )]
+    } else {
+        (0..count)
+            .map(|i| {
+                (
+                    CVPixelBufferGetBaseAddressOfPlane(buffer, i),
+                    CVPixelBufferGetBytesPerRowOfPlane(buffer, i),
+                    CVPixelBufferGetHeightOfPlane(buffer, i),
+                )
+            })
+            .collect()
+    };
+    let planes = layout
+        .into_iter()
+        .map(|(base, stride, rows)| {
+            if base.is_null() {
+                return None;
+            }
+            let len = stride.checked_mul(rows)?;
+            // SAFETY: while locked, the plane is `rows` rows of `stride` bytes at `base` (CoreVideo's own layout);
+            // the slice is copied at once and not held past the unlock.
+            let bytes = unsafe { std::slice::from_raw_parts(base.cast::<u8>(), len) };
+            Some(Plane {
+                data: bytes.to_vec(),
+                stride,
+            })
+        })
+        .collect();
+    // SAFETY: locked above with the same flags; nothing borrowed from it is left.
+    unsafe { CVPixelBufferUnlockBaseAddress(buffer, CVPixelBufferLockFlags::ReadOnly) };
+    planes
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "ios")))]
+mod pixel_buffer_tests {
+    use std::ptr::NonNull;
+
+    use objc2_core_foundation::CFRetained;
+    use objc2_core_video::{
+        kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, CVPixelBuffer, CVPixelBufferCreate,
+        CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane,
+        CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
+    };
+
+    use super::pixel_buffer_planes;
+
+    #[test]
+    fn an_nv12_pixel_buffer_is_copied_plane_by_plane() {
+        let mut out: *mut CVPixelBuffer = std::ptr::null_mut();
+        // SAFETY: a valid out pointer; no attributes.
+        let made = unsafe {
+            CVPixelBufferCreate(
+                None,
+                64,
+                32,
+                kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                None,
+                NonNull::from(&mut out),
+            )
+        };
+        assert_eq!(made, 0);
+        // SAFETY: CVPixelBufferCreate returned a +1 buffer in `out`.
+        let buffer: CFRetained<CVPixelBuffer> =
+            unsafe { CFRetained::from_raw(NonNull::new(out).unwrap()) };
+        // Luma 10 and chroma 200, so the copy shows which plane is which.
+        // SAFETY: locked for writing; each plane is written within its stride * rows.
+        unsafe {
+            assert_eq!(
+                CVPixelBufferLockBaseAddress(&buffer, CVPixelBufferLockFlags(0)),
+                0
+            );
+            for (plane, value, rows) in [(0, 10u8, 32), (1, 200u8, 16)] {
+                let base = CVPixelBufferGetBaseAddressOfPlane(&buffer, plane).cast::<u8>();
+                let stride = CVPixelBufferGetBytesPerRowOfPlane(&buffer, plane);
+                std::ptr::write_bytes(base, value, stride * rows);
+            }
+            CVPixelBufferUnlockBaseAddress(&buffer, CVPixelBufferLockFlags(0));
+        }
+        let planes = pixel_buffer_planes(&buffer).unwrap();
+        assert_eq!(planes.len(), 2);
+        assert!(planes[0].stride >= 64 && planes[0].data.len() == planes[0].stride * 32);
+        assert!(planes[1].stride >= 64 && planes[1].data.len() == planes[1].stride * 16);
+        assert!(planes[0].data.iter().all(|&b| b == 10));
+        assert!(planes[1].data.iter().all(|&b| b == 200));
     }
 }
 

@@ -1,5 +1,6 @@
 use crate::audio::{fill_interleaved, AudioHandle};
 use crate::audio_ring_buffer::{ReadSample, RingBufferConsumer};
+use crate::equalizer::EqFilter;
 
 const FLUSH_SAMPLES: u64 = 256;
 const STALL_CALLBACK_THRESHOLD: u32 = 3;
@@ -18,6 +19,11 @@ pub(crate) struct OutputPump {
     /// at the start of a callback, a frame boundary, so the channels stay in order.
     held_back: u64,
     hold_back: u64,
+    /// The equalizer, `None` when off (the sound then passes untouched), and the settings and rate it was set up
+    /// for. Read from the handle at the start of a callback.
+    eq: Option<EqFilter>,
+    eq_seq: u64,
+    eq_rate: u32,
 }
 
 impl OutputPump {
@@ -37,12 +43,45 @@ impl OutputPump {
             empty_callback_count: 0,
             held_back: 0,
             hold_back: 0,
+            eq: None,
+            eq_seq: 0,
+            eq_rate: 0,
         }
     }
 
     pub(crate) fn set_device_delay(&mut self, delay: std::time::Duration, samples: u64) {
         self.device_delay_samples = samples;
         self.handle.set_output_delay(delay);
+    }
+
+    /// Takes up new equalizer settings or a new rate; does nothing (no maths) when neither changed.
+    fn update_equalizer(&mut self) {
+        // A bitstream isn't samples: it passes untouched, like the volume.
+        if !self.handle.volume_applies() {
+            self.eq = None;
+            self.eq_rate = 0;
+            return;
+        }
+        let seq = self.handle.equalizer_seq();
+        let rate = self.handle.sample_rate();
+        if seq == self.eq_seq && rate == self.eq_rate {
+            return;
+        }
+        // Being changed right now: the old settings play on, and the next callback reads again.
+        let Ok(settings) = self.handle.equalizer_at(seq) else {
+            return;
+        };
+        self.eq = match (settings, self.eq.take()) {
+            (None, _) => None,
+            (Some(settings), Some(mut eq)) if rate == self.eq_rate => {
+                eq.set(&settings, rate);
+                Some(eq)
+            }
+            // Just turned on, or another sound: no history from before.
+            (Some(settings), _) => Some(EqFilter::new(&settings, rate)),
+        };
+        self.eq_seq = seq;
+        self.eq_rate = rate;
     }
 
     fn flush_pending(&mut self) {
@@ -91,6 +130,7 @@ impl OutputPump {
         }
 
         let vol = self.handle.effective_volume();
+        self.update_equalizer();
         self.hold_back = self.handle.later_by_samples();
         let source_wide = self.handle.channels() as usize;
         self.consumer.set_frame_channels(source_wide);
@@ -99,11 +139,20 @@ impl OutputPump {
             let mut any_valid = false;
             for frame in data.chunks_mut(channels) {
                 self.apply_due_rate_changes();
+                let mut channel = 0;
                 any_valid |= fill_interleaved(
                     frame,
                     channels,
                     |s| convert(gain(s, vol)),
-                    || self.read_source_sample(),
+                    || {
+                        let sample = self.read_source_sample()?;
+                        let sample = match self.eq.as_mut() {
+                            Some(eq) => eq.process(channel, sample),
+                            None => sample,
+                        };
+                        channel += 1;
+                        Some(sample)
+                    },
                 );
             }
             self.flush_pending();
@@ -133,6 +182,14 @@ impl OutputPump {
             if valid {
                 any_valid_in_callback = true;
             }
+            let (left, right) = match self.eq.as_mut() {
+                Some(eq) if valid && source_channels == 1 => {
+                    let mono = eq.process(0, left);
+                    (mono, mono)
+                }
+                Some(eq) if valid => (eq.process(0, left), eq.process(1, right)),
+                _ => (left, right),
+            };
 
             if !valid {
                 for sample in frame.iter_mut() {
@@ -211,6 +268,9 @@ impl OutputPump {
                 self.reported = 0;
                 // After a seek the sound starts again from the new place: held back afresh.
                 self.held_back = 0;
+                if let Some(eq) = self.eq.as_mut() {
+                    eq.reset();
+                }
                 self.handle.reset_samples_played();
                 self.consumer.acknowledge_flush();
                 None
@@ -329,5 +389,89 @@ mod delay_tests {
             sound_at >= 4,
             "held back 2 ms (4 samples) after the seek: {out:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod equalizer_tests {
+    use std::time::Duration;
+
+    use super::OutputPump;
+    use crate::audio::{AudioHandle, Equalizer};
+    use crate::audio_ring_buffer::{audio_ring_buffer, RingBufferConfig, RingBufferProducer};
+
+    fn rig() -> (AudioHandle, RingBufferProducer, OutputPump) {
+        let handle = AudioHandle::new();
+        handle.set_audio_format(48_000, 2);
+        handle.set_audio_base_pts(Duration::ZERO);
+        let (producer, consumer) = audio_ring_buffer(RingBufferConfig {
+            capacity_samples: 1 << 16,
+            prefill_samples: 2,
+        });
+        let pump = OutputPump::new(consumer, handle.clone(), 2);
+        handle.start_playback_epoch();
+        (handle, producer, pump)
+    }
+
+    /// A stereo 1 kHz tone, as interleaved samples.
+    fn tone(frames: usize) -> Vec<f32> {
+        (0..frames)
+            .flat_map(|i| {
+                let s = 0.5 * (2.0 * std::f32::consts::PI * i as f32 / 48.0).sin();
+                [s, -s]
+            })
+            .collect()
+    }
+
+    fn boosted() -> Equalizer {
+        let mut eq = Equalizer::FLAT;
+        eq.bands_db[4] = 20.0;
+        eq
+    }
+
+    #[test]
+    fn off_passes_the_sound_bit_exact() {
+        let (handle, producer, mut pump) = rig();
+        let sound = tone(256);
+        let mut out = vec![0.0f32; sound.len()];
+        // On for a while, then off: what was filtered before leaves no trace.
+        handle.set_equalizer(Some(boosted()));
+        producer.write(&sound);
+        pump.fill_with(&mut out, true, |s| s);
+        handle.set_equalizer(None);
+        producer.write(&sound);
+        pump.fill_with(&mut out, true, |s| s);
+        assert_eq!(out, sound);
+    }
+
+    #[test]
+    fn on_changes_the_sound_and_a_bitstream_is_left_alone() {
+        let (handle, producer, mut pump) = rig();
+        handle.set_equalizer(Some(boosted()));
+        let sound = tone(256);
+        producer.write(&sound);
+        let mut out = vec![0.0f32; sound.len()];
+        pump.fill_with(&mut out, true, |s| s);
+        assert_ne!(out, sound);
+        assert!(out.iter().all(|s| s.abs() <= 1.0));
+
+        handle.set_bitstream(true);
+        producer.write(&sound);
+        pump.fill_with(&mut out, true, |s| s);
+        assert_eq!(out, sound);
+    }
+
+    #[test]
+    fn a_seek_leaves_no_sound_ringing_from_before() {
+        let (handle, producer, mut pump) = rig();
+        handle.set_equalizer(Some(boosted()));
+        producer.write(&tone(4800));
+        pump.fill_with(&mut vec![0.0f32; 9600], true, |s| s);
+        // The new place is silent: so is what plays.
+        producer.request_flush();
+        producer.write(&[0.0; 512]);
+        let mut out = vec![-1.0f32; 512];
+        pump.fill_with(&mut out, true, |s| s);
+        assert!(out.iter().all(|&s| s == 0.0), "{:?}", &out[..16]);
     }
 }

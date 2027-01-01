@@ -34,6 +34,7 @@ pub mod colour_parse;
 pub mod decode_path;
 pub mod demux_cache;
 pub mod display_probe;
+pub mod equalizer;
 #[cfg(all(
     feature = "ffmpeg",
     any(target_os = "linux", target_os = "macos", target_os = "windows")

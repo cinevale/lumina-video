@@ -14,8 +14,10 @@
 //! presented relative to the audio playback position.
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+
+pub use crate::equalizer::{Equalizer, EQ_BANDS, EQ_BANDS_HZ, EQ_MAX_DB, EQ_PRESETS};
 
 /// Audio playback state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +109,13 @@ struct AudioHandleInner {
     speed_bits: AtomicU32,
     media_elapsed_q16: AtomicU64,
     output_delay_us: AtomicU64,
+    /// The equalizer's settings: on or off, then the preamp and each band in dB (as `f32` bits). A seqlock: a
+    /// writer (holding `eq_write`) makes `eq_seq` odd, stores, then even again; the audio callback reads without
+    /// locking and keeps its old settings if `eq_seq` moved meanwhile.
+    eq_on: AtomicBool,
+    eq_db: [AtomicU32; 1 + EQ_BANDS],
+    eq_seq: AtomicU64,
+    eq_write: Mutex<()>,
 }
 
 impl AudioHandle {
@@ -131,6 +140,10 @@ impl AudioHandle {
                 speed_bits: AtomicU32::new(1.0f32.to_bits()),
                 media_elapsed_q16: AtomicU64::new(0),
                 output_delay_us: AtomicU64::new(0),
+                eq_on: AtomicBool::new(false),
+                eq_db: std::array::from_fn(|_| AtomicU32::new(0)),
+                eq_seq: AtomicU64::new(0),
+                eq_write: Mutex::new(()),
             }),
         }
     }
@@ -179,6 +192,80 @@ impl AudioHandle {
         } else {
             self.volume() as f32 / 100.0
         }
+    }
+
+    /// Turns VLC's equalizer on with these settings (brought within range, see [`Equalizer::clamped`]), or off with
+    /// `None`: off, the sound passes untouched. Applies to decoded sound, not to a bitstream passed through.
+    pub fn set_equalizer(&self, settings: Option<Equalizer>) {
+        let inner = &self.inner;
+        // The lock only orders writers; the audio callback never takes it.
+        let _writer = inner
+            .eq_write
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let seq = inner.eq_seq.load(Ordering::Relaxed);
+        inner.eq_seq.store(seq.wrapping_add(1), Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
+        let settings = settings.map(Equalizer::clamped);
+        inner.eq_on.store(settings.is_some(), Ordering::Relaxed);
+        let eq = settings.unwrap_or(Equalizer::FLAT);
+        let values = std::iter::once(eq.preamp_db).chain(eq.bands_db);
+        for (slot, db) in inner.eq_db.iter().zip(values) {
+            slot.store(db.to_bits(), Ordering::Relaxed);
+        }
+        inner.eq_seq.store(seq.wrapping_add(2), Ordering::Release);
+    }
+
+    /// The equalizer's settings, `None` when it's off.
+    pub fn equalizer(&self) -> Option<Equalizer> {
+        let _writer = self
+            .inner
+            .eq_write
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.read_equalizer()
+    }
+
+    fn read_equalizer(&self) -> Option<Equalizer> {
+        let inner = &self.inner;
+        if !inner.eq_on.load(Ordering::Relaxed) {
+            return None;
+        }
+        let db = |i: usize| {
+            inner
+                .eq_db
+                .get(i)
+                .map_or(0.0, |v| f32::from_bits(v.load(Ordering::Relaxed)))
+        };
+        Some(Equalizer {
+            preamp_db: db(0),
+            bands_db: std::array::from_fn(|i| db(i + 1)),
+        })
+    }
+
+    /// Changes whenever the equalizer's settings do: the pump compares it to what it last read.
+    pub(crate) fn equalizer_seq(&self) -> u64 {
+        self.inner.eq_seq.load(Ordering::Acquire)
+    }
+
+    /// The equalizer's settings as of `seq` (from [`Self::equalizer_seq`]), without locking, or `Err` if they were
+    /// being changed meanwhile (read again later).
+    pub(crate) fn equalizer_at(&self, seq: u64) -> Result<Option<Equalizer>, ()> {
+        if seq % 2 == 1 {
+            return Err(());
+        }
+        let settings = self.read_equalizer();
+        std::sync::atomic::fence(Ordering::Acquire);
+        if self.inner.eq_seq.load(Ordering::Relaxed) == seq {
+            Ok(settings)
+        } else {
+            Err(())
+        }
+    }
+
+    /// The sound's sample rate, in Hz.
+    pub(crate) fn sample_rate(&self) -> u32 {
+        self.inner.sample_rate.load(Ordering::Relaxed)
     }
 
     /// Returns the current playback position.
@@ -1345,6 +1432,25 @@ mod tests {
         let mut wide = [1.0f32; 16];
         assert!(!fill_interleaved(&mut wide, 8, |s| s, || empty.next()));
         assert_eq!(wide, [0.0; 16]);
+    }
+
+    #[test]
+    fn equalizer_settings_round_trip_within_range() {
+        let h = AudioHandle::new();
+        assert_eq!(h.equalizer(), None, "off by default");
+        let seq = h.equalizer_seq();
+        let mut eq = Equalizer::FLAT;
+        eq.bands_db[2] = 99.0;
+        eq.preamp_db = f32::NAN;
+        h.set_equalizer(Some(eq));
+        assert_ne!(h.equalizer_seq(), seq, "the pump sees a change");
+        let got = h.equalizer().expect("on");
+        assert_eq!(got.bands_db[2], EQ_MAX_DB);
+        assert_eq!(got.preamp_db, 0.0);
+        assert_eq!(h.equalizer_at(h.equalizer_seq()), Ok(Some(got)));
+        assert_eq!(h.equalizer_at(seq), Err(()), "an old reading is refused");
+        h.set_equalizer(None);
+        assert_eq!(h.equalizer(), None);
     }
 
     #[test]

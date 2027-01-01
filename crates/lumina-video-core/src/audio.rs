@@ -116,6 +116,9 @@ struct AudioHandleInner {
     eq_db: [AtomicU32; 1 + EQ_BANDS],
     eq_seq: AtomicU64,
     eq_write: Mutex<()>,
+    /// The audio effects ([`crate::audio_effects::AudioEffects`]) in one word, read together by the callback: bit 0
+    /// the compressor, bit 1 the normaliser, the high 32 bits the widening (`f32` bits).
+    effects: AtomicU64,
 }
 
 impl AudioHandle {
@@ -144,6 +147,7 @@ impl AudioHandle {
                 eq_db: std::array::from_fn(|_| AtomicU32::new(0)),
                 eq_seq: AtomicU64::new(0),
                 eq_write: Mutex::new(()),
+                effects: AtomicU64::new(0),
             }),
         }
     }
@@ -214,6 +218,29 @@ impl AudioHandle {
             slot.store(db.to_bits(), Ordering::Relaxed);
         }
         inner.eq_seq.store(seq.wrapping_add(2), Ordering::Release);
+    }
+
+    /// Turns VLC's audio effects on or off (the widening brought within 0 to 1; not a number is 0). Applies to decoded
+    /// sound, not to a bitstream passed through.
+    pub fn set_audio_effects(&self, effects: crate::audio_effects::AudioEffects) {
+        let widening = if effects.widening.is_nan() {
+            0.0
+        } else {
+            effects.widening.clamp(0.0, 1.0)
+        };
+        let word = u64::from(effects.compressor)
+            | (u64::from(effects.normalize) << 1)
+            | (u64::from(widening.to_bits()) << 32);
+        self.inner.effects.store(word, Ordering::Release);
+    }
+
+    /// The audio effects on.
+    pub fn audio_effects(&self) -> crate::audio_effects::AudioEffects {
+        effects_of(self.effects_word())
+    }
+
+    pub(crate) fn effects_word(&self) -> u64 {
+        self.inner.effects.load(Ordering::Acquire)
     }
 
     /// The equalizer's settings, `None` when it's off.
@@ -1245,6 +1272,15 @@ pub fn set_preferred_output_device(_id: Option<String>) {}
 #[must_use]
 pub fn preferred_output_device() -> Option<String> {
     None
+}
+
+/// The audio effects a word from [`AudioHandle::effects_word`] holds.
+pub(crate) fn effects_of(word: u64) -> crate::audio_effects::AudioEffects {
+    crate::audio_effects::AudioEffects {
+        compressor: word & 1 != 0,
+        normalize: word & 2 != 0,
+        widening: f32::from_bits(u32::try_from(word >> 32).unwrap_or(0)),
+    }
 }
 
 pub fn fill_interleaved<T: Copy>(

@@ -1,6 +1,10 @@
 use crate::audio::{fill_interleaved, AudioHandle};
+use crate::audio_effects::EffectsDsp;
 use crate::audio_ring_buffer::{ReadSample, RingBufferConsumer};
 use crate::equalizer::EqFilter;
+
+/// The most channels the effects handle in one frame (7.1 is 8).
+const MAX_EFFECT_CHANNELS: usize = 16;
 
 const FLUSH_SAMPLES: u64 = 256;
 const STALL_CALLBACK_THRESHOLD: u32 = 3;
@@ -24,6 +28,10 @@ pub(crate) struct OutputPump {
     eq: Option<EqFilter>,
     eq_seq: u64,
     eq_rate: u32,
+    /// The audio effects, `None` when all are off, and the settings word and rate they were set up for.
+    fx: Option<EffectsDsp>,
+    fx_word: u64,
+    fx_rate: u32,
 }
 
 impl OutputPump {
@@ -46,6 +54,9 @@ impl OutputPump {
             eq: None,
             eq_seq: 0,
             eq_rate: 0,
+            fx: None,
+            fx_word: 0,
+            fx_rate: 0,
         }
     }
 
@@ -82,6 +93,31 @@ impl OutputPump {
         };
         self.eq_seq = seq;
         self.eq_rate = rate;
+    }
+
+    /// Takes up new effect settings or a new rate; nothing to do when neither changed.
+    fn update_effects(&mut self) {
+        if !self.handle.volume_applies() {
+            self.fx = None;
+            self.fx_rate = 0;
+            return;
+        }
+        let word = self.handle.effects_word();
+        let rate = self.handle.sample_rate();
+        if word == self.fx_word && rate == self.fx_rate {
+            return;
+        }
+        let effects = crate::audio::effects_of(word);
+        self.fx = match (effects.any(), self.fx.take()) {
+            (false, _) => None,
+            (true, Some(mut fx)) if rate == self.fx_rate => {
+                fx.set(effects);
+                Some(fx)
+            }
+            (true, _) => Some(EffectsDsp::new(effects, rate)),
+        };
+        self.fx_word = word;
+        self.fx_rate = rate;
     }
 
     fn flush_pending(&mut self) {
@@ -131,9 +167,48 @@ impl OutputPump {
 
         let vol = self.handle.effective_volume();
         self.update_equalizer();
+        self.update_effects();
         self.hold_back = self.handle.later_by_samples();
         let source_wide = self.handle.channels() as usize;
         self.consumer.set_frame_channels(source_wide);
+        if source_wide > 2
+            && source_wide == self.output_channels
+            && self.fx.is_some()
+            && source_wide <= MAX_EFFECT_CHANNELS
+        {
+            // With effects, a whole frame is read, then processed, then written.
+            let channels = self.output_channels;
+            let mut any_valid = false;
+            let mut buffer = [0.0f32; MAX_EFFECT_CHANNELS];
+            for frame in data.chunks_mut(channels) {
+                self.apply_due_rate_changes();
+                let mut whole = true;
+                for (channel, slot) in buffer.iter_mut().take(channels).enumerate() {
+                    let Some(sample) = self.read_source_sample() else {
+                        whole = false;
+                        break;
+                    };
+                    *slot = match self.eq.as_mut() {
+                        Some(eq) => eq.process(channel, sample),
+                        None => sample,
+                    };
+                }
+                if whole {
+                    if let Some(fx) = self.fx.as_mut() {
+                        fx.process(buffer.get_mut(..channels).unwrap_or_default());
+                    }
+                    for (out, sample) in frame.iter_mut().zip(buffer) {
+                        *out = convert(gain(sample, vol));
+                    }
+                } else {
+                    frame.fill(zero);
+                }
+                any_valid |= whole;
+            }
+            self.flush_pending();
+            self.track_stall(any_valid);
+            return;
+        }
         if source_wide > 2 && source_wide == self.output_channels {
             let channels = self.output_channels;
             let mut any_valid = false;
@@ -188,6 +263,20 @@ impl OutputPump {
                     (mono, mono)
                 }
                 Some(eq) if valid => (eq.process(0, left), eq.process(1, right)),
+                _ => (left, right),
+            };
+            let (left, right) = match self.fx.as_mut() {
+                Some(fx) if valid => {
+                    let mut pair = [left, right];
+                    if source_channels == 1 {
+                        // One channel: processed as one, so the widening leaves it alone.
+                        fx.process(&mut pair[..1]);
+                        (pair[0], pair[0])
+                    } else {
+                        fx.process(&mut pair);
+                        (pair[0], pair[1])
+                    }
+                }
                 _ => (left, right),
             };
 
@@ -473,5 +562,90 @@ mod equalizer_tests {
         let mut out = vec![-1.0f32; 512];
         pump.fill_with(&mut out, true, |s| s);
         assert!(out.iter().all(|&s| s == 0.0), "{:?}", &out[..16]);
+    }
+}
+
+#[cfg(test)]
+mod effects_tests {
+    use std::time::Duration;
+
+    use super::OutputPump;
+    use crate::audio::AudioHandle;
+    use crate::audio_effects::AudioEffects;
+    use crate::audio_ring_buffer::{audio_ring_buffer, RingBufferConfig, RingBufferProducer};
+
+    fn rig(channels: u32) -> (AudioHandle, RingBufferProducer, OutputPump) {
+        let handle = AudioHandle::new();
+        handle.set_audio_format(48_000, channels);
+        handle.set_audio_base_pts(Duration::ZERO);
+        let (producer, consumer) = audio_ring_buffer(RingBufferConfig {
+            capacity_samples: 1 << 18,
+            prefill_samples: 2,
+        });
+        let pump = OutputPump::new(consumer, handle.clone(), channels as usize);
+        handle.start_playback_epoch();
+        (handle, producer, pump)
+    }
+
+    fn quiet(frames: usize, channels: usize) -> Vec<f32> {
+        (0..frames)
+            .flat_map(|i| {
+                let s = 0.05 * (2.0 * std::f32::consts::PI * i as f32 / 48.0).sin();
+                std::iter::repeat_n(s, channels)
+            })
+            .collect()
+    }
+
+    fn rms(samples: &[f32]) -> f32 {
+        (samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32).sqrt()
+    }
+
+    /// The compressor's makeup gain raises a quiet sound, in stereo and in 5.1; off, it passes bit exact; a bitstream
+    /// is left alone.
+    #[test]
+    fn effects_apply_to_stereo_and_surround_and_off_is_bit_exact() {
+        for channels in [2u32, 6] {
+            let (handle, producer, mut pump) = rig(channels);
+            let sound = quiet(9_600, channels as usize);
+            let mut out = vec![0.0f32; sound.len()];
+            handle.set_audio_effects(AudioEffects {
+                compressor: true,
+                ..Default::default()
+            });
+            assert!(handle.audio_effects().compressor);
+            producer.write(&sound);
+            pump.fill_with(&mut out, true, |s| s);
+            let tail = out.len() / 2;
+            assert!(
+                rms(&out[tail..]) > rms(&sound[tail..]) * 1.5,
+                "{channels} channels louder"
+            );
+            handle.set_audio_effects(AudioEffects::default());
+            producer.write(&sound);
+            pump.fill_with(&mut out, true, |s| s);
+            assert_eq!(out, sound, "{channels} channels: off is untouched");
+            handle.set_audio_effects(AudioEffects {
+                compressor: true,
+                ..Default::default()
+            });
+            handle.set_bitstream(true);
+            producer.write(&sound);
+            pump.fill_with(&mut out, true, |s| s);
+            assert_eq!(out, sound, "a bitstream passes as it is");
+        }
+        let handle = AudioHandle::new();
+        handle.set_audio_effects(AudioEffects {
+            widening: f32::NAN,
+            normalize: true,
+            compressor: false,
+        });
+        assert_eq!(
+            handle.audio_effects(),
+            AudioEffects {
+                widening: 0.0,
+                normalize: true,
+                compressor: false
+            }
+        );
     }
 }

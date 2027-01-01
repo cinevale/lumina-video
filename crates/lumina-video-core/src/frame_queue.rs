@@ -2965,12 +2965,22 @@ impl FrameScheduler {
             }
             self.reset_rejection_tracking();
 
-            let Some(frame) = queue.pop() else { continue };
+            let Some(mut frame) = queue.pop() else {
+                continue;
+            };
 
             // Skip if this frame is older than what we already have
             if let Some(ref current) = self.current_frame {
                 if frame.pts < current.pts {
                     continue;
+                }
+                // Following the sound, a frame already replaced by a later due one would only hold the picture back
+                // (frames faster than the display refreshes, high speeds): show the newest due, drop the rest.
+                if self.use_audio_as_sync_master && audio_started {
+                    while queue.peek_pts().is_some_and(|pts| pts <= current_pos) {
+                        let Some(later) = queue.pop() else { break };
+                        frame = later;
+                    }
                 }
             }
 
@@ -4193,6 +4203,25 @@ mod tests {
             Some(STEP * 26),
             "the picture didn't follow the sound"
         );
+    }
+
+    /// Regression: each repaint took only the next queued frame, even when later ones were due too, so when frames
+    /// came faster than the display refreshed (4x on a 100 Hz screen) the picture fell further behind the sound
+    /// every second, without limit. Now a repaint shows the newest frame due, dropping the ones it replaces.
+    #[test]
+    fn a_picture_behind_the_sound_skips_to_the_newest_frame_due() {
+        let mut rig = Rig::new(Duration::ZERO, Duration::ZERO);
+        rig.decode(100);
+        assert_eq!(rig.present(), Some(Duration::ZERO));
+        // The sound moves on three frames between two repaints.
+        rig.play_audio(STEP * 3);
+        assert_eq!(
+            rig.present(),
+            Some(STEP * 3),
+            "showed a frame already replaced"
+        );
+        rig.play_audio(STEP);
+        assert_eq!(rig.present(), Some(STEP * 4));
     }
 
     /// The frame due at media position `pos` for frames every `STEP` from 0: the nearest one, from the media

@@ -1334,6 +1334,13 @@ impl VideoDecoderBackend for MediaVideoDecoder {
         self.seek_raw(position)
     }
 
+    fn seek_keyframe(&mut self, position: Duration) -> Result<(), VideoError> {
+        self.seek(position)?;
+        // The demuxer landed on the keyframe at or before `position`: its frames show, none dropped.
+        self.discard_until = None;
+        Ok(())
+    }
+
     fn metadata(&self) -> &VideoMetadata {
         &self.metadata
     }

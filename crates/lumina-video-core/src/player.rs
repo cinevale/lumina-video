@@ -717,6 +717,33 @@ impl CorePlayer {
         }
     }
 
+    /// Seeks to the keyframe at or before `position` and shows it (scrubbing: fast, not exact; the sound goes to
+    /// `position`). [`CorePlayer::seek`] after it is exact.
+    pub fn seek_keyframe(&mut self, position: Duration) {
+        if let Some(ref thread) = self.decode_thread {
+            thread.seek_keyframe(position);
+            self.scheduler.seek(position);
+            #[cfg(all(
+                feature = "ffmpeg",
+                any(
+                    all(target_os = "linux", feature = "device-audio"),
+                    target_os = "macos",
+                    target_os = "windows"
+                )
+            ))]
+            if let Some(ref audio_thread) = self.audio_thread {
+                audio_thread.seek(position);
+            }
+            match self.state {
+                VideoState::Playing { .. } => self.state = VideoState::Playing { position },
+                VideoState::Paused { .. } | VideoState::Ended => {
+                    self.state = VideoState::Paused { position };
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Toggles between play and pause.
     pub fn toggle_playback(&mut self) {
         match self.state {

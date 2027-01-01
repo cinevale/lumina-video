@@ -36,6 +36,8 @@ pub enum DecodeCommand {
     Pause,
     /// Seek to a specific position
     Seek(Duration),
+    /// Seek to the keyframe at or before a position, showing it (scrubbing: fast, not exact)
+    SeekKeyframe(Duration),
     /// Stop the decode thread
     Stop,
     /// Set muted state (sent to platform decoder: AVPlayer on iOS/macOS, ExoPlayer on Android).
@@ -382,6 +384,13 @@ impl DecodeThread {
         let _ = self.command_tx.send(DecodeCommand::Seek(position));
     }
 
+    /// Seeks to the keyframe at or before `position` and shows it (scrubbing: fast, not exact).
+    pub fn seek_keyframe(&self, position: Duration) {
+        self.frame_queue.flush();
+        self.buffering_percent.store(0, Ordering::Relaxed);
+        let _ = self.command_tx.send(DecodeCommand::SeekKeyframe(position));
+    }
+
     /// Stops the decode thread.
     ///
     /// This stops the frame queue first to wake any blocked push() calls,
@@ -493,9 +502,14 @@ fn process_decode_command<D: VideoDecoderBackend>(
             }
             return CommandResult::Continue(Some(false));
         }
-        DecodeCommand::Seek(position) => {
+        DecodeCommand::Seek(position) | DecodeCommand::SeekKeyframe(position) => {
             frame_queue.flush();
-            if let Err(e) = decoder.seek(position) {
+            let sought = if matches!(cmd, DecodeCommand::SeekKeyframe(_)) {
+                decoder.seek_keyframe(position)
+            } else {
+                decoder.seek(position)
+            };
+            if let Err(e) = sought {
                 tracing::error!("Seek failed: {}", e);
                 // Don't clear EOS if seek failed — prevents infinite loop
                 // when loop_playback tries to seek on live streams
@@ -1198,7 +1212,8 @@ fn process_audio_command<P: AudioTransport, D: AudioSource>(
             player.pause();
             CommandResult::Continue(Some(false))
         }
-        DecodeCommand::Seek(position) => {
+        // The sound has no keyframes: it goes where a keyframe seek was asked for.
+        DecodeCommand::Seek(position) | DecodeCommand::SeekKeyframe(position) => {
             feed.flush();
             state.resume_at = Some(position);
             if let Err(e) = decoder.seek(position) {

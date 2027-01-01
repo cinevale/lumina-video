@@ -1249,6 +1249,12 @@ pub trait VideoDecoderBackend: Send {
     /// Seeks to a specific position in the video.
     fn seek(&mut self, position: Duration) -> Result<(), VideoError>;
 
+    /// Seeks to the keyframe at or before `position` and decodes from it, without dropping the frames before
+    /// `position` (scrubbing: fast, not exact). A decoder that can't is exact instead.
+    fn seek_keyframe(&mut self, position: Duration) -> Result<(), VideoError> {
+        self.seek(position)
+    }
+
     /// Returns the video metadata.
     fn metadata(&self) -> &VideoMetadata;
 
@@ -1435,6 +1441,10 @@ impl VideoDecoderBackend for Box<dyn VideoDecoderBackend + Send> {
 
     fn seek(&mut self, position: Duration) -> Result<(), VideoError> {
         (**self).seek(position)
+    }
+
+    fn seek_keyframe(&mut self, position: Duration) -> Result<(), VideoError> {
+        (**self).seek_keyframe(position)
     }
 
     fn metadata(&self) -> &VideoMetadata {

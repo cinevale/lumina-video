@@ -77,11 +77,25 @@ pub struct CachingDemuxerProvider {
     current: Current,
     /// Held while a source opens (see `open_cancellable`).
     opening: Mutex<()>,
+    front: Option<Arc<dyn Front>>,
+}
+
+/// Plays some network sources without the cache, tried first for each (lumina's HLS, which fetches segments
+/// itself).
+pub trait Front: Send + Sync {
+    /// A demuxer on `url`, or `None` to leave it to the cache.
+    fn open(
+        &self,
+        url: &str,
+        cancel: &Arc<AtomicBool>,
+    ) -> Option<Result<Box<dyn Demuxer>, MediaError>>;
+    /// How much is held around the readers of the source it plays, if it plays one.
+    fn state(&self) -> Option<CacheState>;
 }
 
 /// Reads a cache's state from outside (the app's LIVE mark and minute bar).
 #[derive(Clone)]
-pub struct CacheHandle(Current);
+pub struct CacheHandle(Current, Option<Arc<dyn Front>>);
 
 /// The source a provider caches now, and its URL.
 type Current = Arc<Mutex<Option<(String, Arc<Source>)>>>;
@@ -89,7 +103,10 @@ type Current = Arc<Mutex<Option<(String, Arc<Source>)>>>;
 impl CacheHandle {
     /// The state of the source being played, while one is cached.
     pub fn state(&self) -> Option<CacheState> {
-        lock(&self.0).as_ref().map(|(_, source)| source.state())
+        lock(&self.0)
+            .as_ref()
+            .map(|(_, source)| source.state())
+            .or_else(|| self.1.as_ref()?.state())
     }
 }
 
@@ -110,12 +127,20 @@ impl CachingDemuxerProvider {
             settings,
             current: Arc::new(Mutex::new(None)),
             opening: Mutex::new(()),
+            front: None,
         }
+    }
+
+    /// Tries `front` first for every network source.
+    #[must_use]
+    pub fn with_front(mut self, front: Arc<dyn Front>) -> Self {
+        self.front = Some(front);
+        self
     }
 
     /// Reads the state of what this provider caches.
     pub fn handle(&self) -> CacheHandle {
-        CacheHandle(Arc::clone(&self.current))
+        CacheHandle(Arc::clone(&self.current), self.front.clone())
     }
 }
 
@@ -140,6 +165,12 @@ impl DemuxerProvider for CachingDemuxerProvider {
         // must share the first's source, not fetch its own. A lock of its own, so the state (read every frame)
         // never waits for a network open.
         let _opening = lock(&self.opening);
+        if let Some(opened) = self.front.as_ref().and_then(|f| f.open(url, &cancel)) {
+            // Another source this provider cached stops.
+            let replaced = lock(&self.current).take();
+            drop(replaced);
+            return opened;
+        }
         let existing = lock(&self.current)
             .as_ref()
             .filter(|(at, _)| at == url)

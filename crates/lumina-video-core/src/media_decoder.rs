@@ -353,6 +353,10 @@ pub struct MediaVideoDecoder {
     packets_since_key: u32,
     key_interval_packets: u32,
     adaptive: Option<Adaptive>,
+    /// A variant change waiting for the new variant's first packet, and that packet once it came (the old decoder
+    /// is drained first): on a demuxer that switches at segment boundaries.
+    boundary: Option<BoundarySwitch>,
+    held: Option<Packet>,
     pending: Option<VideoFrame>,
     anchor: Option<(Instant, Duration)>,
     /// The last frame pacing released, to spot a jump in the timestamps.
@@ -364,6 +368,14 @@ pub struct MediaVideoDecoder {
 }
 
 const PACING_LEAD: Duration = Duration::from_millis(300);
+
+/// The decoder for a variant the demuxer starts at its next segment boundary.
+struct BoundarySwitch {
+    variant: usize,
+    stream: StreamInfo,
+    decoder: Box<dyn VideoDecode>,
+    path: DecodePathInfo,
+}
 /// How long opening waits for the master playlist's declared variant sizes (a small, usually cached request).
 const DECLARED_SIZES_DEADLINE: Duration = Duration::from_secs(2);
 const MAX_PENDING_HDR10_PLUS: usize = 64;
@@ -530,6 +542,8 @@ impl MediaVideoDecoder {
             packets_since_key: 0,
             key_interval_packets: 0,
             adaptive,
+            boundary: None,
+            held: None,
             pending: None,
             anchor: None,
             released_pts: None,
@@ -598,7 +612,9 @@ impl MediaVideoDecoder {
     }
 
     fn apply_active_streams(&mut self) -> Result<(), VideoError> {
-        let mut active = vec![self.video.index];
+        // A variant waiting for its boundary comes first: it's the one the demuxer fetches.
+        let mut active: Vec<usize> = self.boundary.iter().map(|b| b.stream.index).collect();
+        active.push(self.video.index);
         if let Some(s) = self.selected_subtitle_stream() {
             active.push(s);
         }
@@ -642,6 +658,9 @@ impl MediaVideoDecoder {
             return Ok(());
         };
         if variant == adaptive.active {
+            if self.boundary.take().is_some() {
+                self.apply_active_streams()?;
+            }
             return Ok(());
         }
         let stream = adaptive
@@ -659,6 +678,21 @@ impl MediaVideoDecoder {
             return Err(VideoError::Generic(format!(
                 "variant {variant} needs software decode and software fallback is off"
             )));
+        }
+        if self.demuxer.switches_at_boundaries() {
+            tracing::info!(
+                "variant switch {:?} -> {variant} ({}x{}) at the next segment",
+                self.adaptive.as_ref().map(|a| a.active),
+                stream.width,
+                stream.height
+            );
+            self.boundary = Some(BoundarySwitch {
+                variant,
+                stream,
+                decoder,
+                path,
+            });
+            return self.apply_active_streams();
         }
         tracing::info!(
             "variant switch {:?} -> {variant} ({}x{})",
@@ -756,8 +790,18 @@ impl MediaVideoDecoder {
     fn read_packet(&mut self) -> Result<Option<Packet>, VideoError> {
         let started = Instant::now();
         let packet = self.demuxer.read().map_err(video_error)?;
-        let decision = match (&packet, self.adaptive.as_mut()) {
-            (Some(p), Some(a)) if a.pinned.is_none() => {
+        let downloads = self.demuxer.take_downloads();
+        let decision = match (&packet, self.adaptive.as_mut(), downloads) {
+            // A demuxer that fetches segments itself: their downloads are the measure (reading packets on a live
+            // stream only ever goes as fast as the stream plays).
+            (_, Some(a), Some(downloads)) if a.pinned.is_none() => downloads
+                .into_iter()
+                .map(|(bytes, took)| a.abr.record_read(bytes, took))
+                .fold(AbrDecision::Stay, |last, d| match d {
+                    AbrDecision::Switch(_) => d,
+                    AbrDecision::Stay => last,
+                }),
+            (Some(p), Some(a), None) if a.pinned.is_none() => {
                 a.abr.record_read(p.bytes().len(), started.elapsed())
             }
             _ => AbrDecision::Stay,
@@ -813,7 +857,44 @@ impl MediaVideoDecoder {
         }
     }
 
+    /// The new variant's decoder takes over (the old one drained), starting with the packet that came for it.
+    fn finish_boundary(&mut self) -> Result<(), VideoError> {
+        let Some(next) = self.boundary.take() else {
+            return Ok(());
+        };
+        tracing::info!("variant {} playing from its segment boundary", next.variant);
+        self.video = next.stream;
+        self.decoder = next.decoder;
+        self.path = next.path;
+        self.metadata.width = self.video.width;
+        self.metadata.height = self.video.height;
+        if let Some(a) = self.adaptive.as_mut() {
+            a.active = next.variant;
+        }
+        self.eof_sent = false;
+        self.last_side = Default::default();
+        self.hdr10_plus_by_pts.clear();
+        self.path_handle.set(self.path.clone());
+        self.hardware_errors = 0;
+        self.hardware_silent_packets = 0;
+        self.restart_key_tracking();
+        self.media
+            .update(|m| m.active_variant = Some(next.variant as u32));
+        self.apply_active_streams()?;
+        if let Some(p) = self.held.take() {
+            self.note_hdr10_plus(&p);
+            if let Err(e) = self.decoder.send(&p) {
+                tracing::debug!("video packet rejected: {e}");
+            }
+            self.note_packet_sent(p.keyframe, p.pts.is_some_and(|t| t < 0))?;
+        }
+        Ok(())
+    }
+
     fn seek_raw(&mut self, position: Duration) -> Result<(), VideoError> {
+        // After a seek the demuxer reads the variant waiting for its boundary: its decoder takes over now.
+        self.held = None;
+        self.finish_boundary()?;
         self.demuxer
             .seek(position.saturating_add(self.origin))
             .map_err(video_error)?;
@@ -976,6 +1057,9 @@ impl MediaVideoDecoder {
                     };
                     return Ok(Some(VideoFrame::new(pts, frame.frame)));
                 }
+                Receive::Finished | Receive::NeedInput if self.held.is_some() => {
+                    self.finish_boundary()?;
+                }
                 Receive::Finished => {
                     self.eof = true;
                     return Ok(None);
@@ -986,6 +1070,16 @@ impl MediaVideoDecoder {
                         return Ok(None);
                     }
                     match self.read_packet()? {
+                        Some(p)
+                            if self
+                                .boundary
+                                .as_ref()
+                                .is_some_and(|b| b.stream.index == p.stream) =>
+                        {
+                            // The new variant's first packet: the old decoder gives what it holds, then hands over.
+                            self.held = Some(p);
+                            self.decoder.drain();
+                        }
                         Some(p) if p.stream == self.video.index => {
                             self.note_hdr10_plus(&p);
                             if let Err(e) = self.decoder.send(&p) {

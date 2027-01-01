@@ -40,6 +40,11 @@ pub mod equalizer;
     any(target_os = "linux", target_os = "macos", target_os = "windows")
 ))]
 pub mod ffmpeg_media;
+#[cfg(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+pub(crate) mod hls;
 pub mod media_backend;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod media_decoder;

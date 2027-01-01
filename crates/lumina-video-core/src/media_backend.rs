@@ -270,6 +270,18 @@ pub trait Demuxer: Send {
     fn read(&mut self) -> Result<Option<Packet>, MediaError>;
     fn seek(&mut self, position: Duration) -> Result<(), MediaError>;
     fn set_active_streams(&mut self, streams: &[usize]) -> Result<(), MediaError>;
+
+    /// A demuxer that fetches an adaptive stream's variants itself (lumina's HLS): the downloads since the last
+    /// call, as (bytes, time taken), for the quality choice. `None`: this demuxer doesn't measure downloads.
+    fn take_downloads(&mut self) -> Option<Vec<(usize, Duration)>> {
+        None
+    }
+
+    /// Whether a change of variant (another program's video made active) starts at a segment boundary of the
+    /// stream, with the old variant's packets until then and the new one's from a keyframe, instead of after a seek.
+    fn switches_at_boundaries(&self) -> bool {
+        false
+    }
 }
 
 pub trait VideoDecode: Send {

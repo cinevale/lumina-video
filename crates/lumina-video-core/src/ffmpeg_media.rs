@@ -295,7 +295,7 @@ pub const NETWORK_PROTOCOLS: &str = "http,https,tls,tcp,crypto,httpproxy";
 
 /// A header value as sent: line breaks removed (no header injection), cut to [`HEADER_MAX`] bytes on a character
 /// boundary.
-fn header_value(value: &str) -> String {
+pub(crate) fn header_value(value: &str) -> String {
     let flat: String = value
         .chars()
         .filter(|c| *c != '\r' && *c != '\n' && *c != '\0')
@@ -494,14 +494,16 @@ pub fn caching_provider(
     network: NetworkOptions,
     settings: crate::demux_cache::CacheSettings,
 ) -> crate::demux_cache::CachingDemuxerProvider {
-    let ffmpeg = FfmpegDemuxerProvider::with_network(network);
+    let ffmpeg = FfmpegDemuxerProvider::with_network(network.clone());
     let opener: Arc<crate::demux_cache::Opener> =
         Arc::new(move |url, interrupt| ffmpeg.open_with_interrupt(url, interrupt));
+    let hls = Arc::new(crate::hls::Engine::new(network));
     crate::demux_cache::CachingDemuxerProvider::new(
         opener,
         |url| is_network_location(input_location(url).as_ref()),
         settings,
     )
+    .with_front(hls)
 }
 
 impl DemuxerProvider for FfmpegDemuxerProvider {
@@ -577,6 +579,65 @@ impl DemuxerProvider for ByteSourceDemuxerProvider {
         .map_err(|e| failed(&e))?;
         let info = container_info(&input);
         Ok(Box::new(FfmpegDemuxer { input, info }))
+    }
+}
+
+/// An MPEG-TS stream read from `source` as it arrives, for lumina's HLS ([`crate::hls`]): the segments of the variant
+/// playing, one after another. Each packet comes with its byte position in the stream, which tells the segment it's
+/// from. `stop` ends a read that's waiting for bytes.
+pub(crate) struct TsStream {
+    input: ffmpeg::format::context::Input,
+    info: ContainerInfo,
+}
+
+impl TsStream {
+    pub(crate) fn open(
+        source: impl std::io::Read + Send + 'static,
+        stop: Arc<AtomicBool>,
+    ) -> Result<Self, MediaError> {
+        init()?;
+        let failed = |e: &dyn std::fmt::Display| MediaError::Open(format!("HLS stream: {e}"));
+        let io = ffmpeg::format::context::StreamIo::from_read(source).map_err(|e| failed(&e))?;
+        // Enough to find the streams at a segment's start (its keyframe), not seconds of it: the open is the wait.
+        let mut options = ffmpeg::Dictionary::new();
+        options.set("analyzeduration", "1500000");
+        options.set("probesize", "2000000");
+        let input = ffmpeg::format::input_from_stream_with_interrupt(
+            io,
+            Some("stream.ts"),
+            Some(options),
+            move || stop.load(Ordering::Acquire),
+        )
+        .map_err(|e| failed(&e))?;
+        let info = container_info(&input);
+        Ok(Self { input, info })
+    }
+
+    pub(crate) fn info(&self) -> &ContainerInfo {
+        &self.info
+    }
+
+    /// The next packet and its byte position in the stream (`None` at the stream's end).
+    pub(crate) fn read(&mut self) -> Result<Option<(Packet, i64)>, MediaError> {
+        let mut packet = ffmpeg::Packet::empty();
+        match packet.read(&mut self.input) {
+            Ok(()) => {
+                let position = i64::try_from(packet.position()).unwrap_or(-1);
+                Ok(Some((
+                    Packet {
+                        stream: packet.stream(),
+                        pts: packet.pts(),
+                        dts: packet.dts(),
+                        duration: packet.duration(),
+                        keyframe: packet.is_key(),
+                        payload: Box::new(FfPacket(packet)),
+                    },
+                    position,
+                )))
+            }
+            Err(ffmpeg::Error::Eof) => Ok(None),
+            Err(e) => Err(MediaError::Decode(format!("read: {e}"))),
+        }
     }
 }
 

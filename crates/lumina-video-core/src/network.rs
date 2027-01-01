@@ -174,8 +174,15 @@ async fn http_get(
     max_body_bytes: usize,
     range: Option<(u64, u64)>,
 ) -> Result<Fetched, HyperHttpError> {
-    let mut current_uri: Uri = url.parse().map_err(|_| HyperHttpError::Uri)?;
+    get_with(&https_client()?, url, max_body_bytes, range, &[], false).await
+}
 
+type HttpsClient = Client<
+    hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
+    Empty<Bytes>,
+>;
+
+fn https_client() -> Result<HttpsClient, HyperHttpError> {
     // On Android, use bundled webpki-roots since native root certs aren't accessible
     // from Rust native code. On other platforms, use native system roots.
     #[cfg(target_os = "android")]
@@ -202,7 +209,20 @@ async fn http_get(
         builder.https_or_http().enable_http1().build()
     };
 
-    let client: Client<_, Empty<Bytes>> = Client::builder(TokioExecutor::new()).build(https);
+    Ok(Client::builder(TokioExecutor::new()).build(https))
+}
+
+/// A GET with `client`, following redirects; the body is capped at `max_body_bytes` as it arrives (an error past
+/// it, or with `truncate` the first `max_body_bytes` only).
+async fn get_with(
+    client: &HttpsClient,
+    url: &str,
+    max_body_bytes: usize,
+    range: Option<(u64, u64)>,
+    headers: &[(header::HeaderName, header::HeaderValue)],
+    truncate: bool,
+) -> Result<Fetched, HyperHttpError> {
+    let mut current_uri: Uri = url.parse().map_err(|_| HyperHttpError::Uri)?;
 
     const MAX_REDIRECTS: usize = 5;
     let mut redirects = 0;
@@ -219,6 +239,9 @@ async fn http_get(
                 header::RANGE,
                 format!("bytes={}-{}", offset, offset + len.saturating_sub(1)),
             );
+        }
+        for (name, value) in headers {
+            builder = builder.header(name, value);
         }
         let req = builder
             .body(Empty::<Bytes>::new())
@@ -272,7 +295,7 @@ async fn http_get(
         .and_then(|s| s.parse::<usize>().ok());
 
     if let Some(len) = content_length {
-        if len > max_body_bytes {
+        if len > max_body_bytes && !truncate {
             return Err(HyperHttpError::BodyTooLarge);
         }
     }
@@ -288,7 +311,12 @@ async fn http_get(
             let chunk: Bytes = chunk;
             // Check size BEFORE allocating
             if bytes.len() + chunk.len() > max_body_bytes {
-                return Err(HyperHttpError::BodyTooLarge);
+                if !truncate {
+                    return Err(HyperHttpError::BodyTooLarge);
+                }
+                let room = max_body_bytes - bytes.len();
+                bytes.extend_from_slice(chunk.get(..room).unwrap_or_default());
+                break;
             }
             bytes.extend_from_slice(&chunk);
         }
@@ -378,6 +406,70 @@ fn hls_runtime() -> Result<tokio::runtime::Runtime, String> {
         .enable_all()
         .build()
         .map_err(|e| e.to_string())
+}
+
+/// A blocking HTTP client for one stream (lumina's HLS): its connections are kept open between requests, every
+/// request carries the stream's headers, and a request gives up at its deadline or as soon as `stop` is set.
+pub(crate) struct Http {
+    runtime: tokio::runtime::Runtime,
+    client: HttpsClient,
+    headers: Vec<(header::HeaderName, header::HeaderValue)>,
+}
+
+/// What an [`Http`] request got: the body and the address it came from after redirects.
+pub(crate) struct Body {
+    pub bytes: Vec<u8>,
+    pub url: String,
+}
+
+impl Http {
+    /// `referer` and `user_agent` are sent with every request (already made safe for a header).
+    pub(crate) fn new(referer: Option<&str>, user_agent: Option<&str>) -> Result<Self, String> {
+        let mut headers = Vec::new();
+        for (name, value) in [(header::REFERER, referer), (header::USER_AGENT, user_agent)] {
+            if let Some(value) = value.and_then(|v| header::HeaderValue::from_str(v).ok()) {
+                headers.push((name, value));
+            }
+        }
+        Ok(Self {
+            runtime: hls_runtime()?,
+            client: https_client().map_err(|e| e.to_string())?,
+            headers,
+        })
+    }
+
+    /// GETs `url`: at most `max` bytes (an error past it, or with `truncate` the first `max`), a 2xx status only.
+    pub(crate) fn get(
+        &self,
+        url: &str,
+        max: usize,
+        truncate: bool,
+        deadline: std::time::Duration,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<Body, String> {
+        use std::sync::atomic::Ordering;
+        let fetched = self.runtime.block_on(async {
+            let request = get_with(&self.client, url, max, None, &self.headers, truncate);
+            let stopped = async {
+                while !stop.load(Ordering::Acquire) {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            };
+            tokio::select! {
+                r = tokio::time::timeout(deadline, request) => {
+                    r.map_err(|_| "request timed out".to_owned())?.map_err(|e| e.to_string())
+                }
+                () = stopped => Err("stopped".to_owned()),
+            }
+        })?;
+        if !(200..300).contains(&fetched.status) {
+            return Err(format!("HTTP status {}", fetched.status));
+        }
+        Ok(Body {
+            bytes: fetched.bytes,
+            url: fetched.final_url,
+        })
+    }
 }
 
 pub fn fetch_text(url: &str) -> Result<String, String> {

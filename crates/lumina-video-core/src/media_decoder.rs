@@ -71,17 +71,28 @@ pub fn stream_params(stream: &StreamInfo) -> StreamParams {
     }
 }
 
-fn reference_program(info: &ContainerInfo) -> Option<usize> {
-    info.programs
+/// The program whose sound is listed: an adaptive stream's lowest variant (each variant repeats the sound); for a
+/// recording of several channels, the one holding the video playing (`video`, the stream asked for, else the best).
+fn reference_program(info: &ContainerInfo, video: Option<usize>) -> Option<usize> {
+    if let Some(lowest) = info
+        .programs
         .iter()
         .filter(|p| p.bit_rate > 0)
         .min_by_key(|p| p.bit_rate)
+    {
+        return Some(lowest.index);
+    }
+    let playing = chosen_video_stream(info, video).map(|s| s.index);
+    info.programs
+        .iter()
+        .find(|p| playing.is_some_and(|v| p.streams.contains(&v)))
+        .or_else(|| info.programs.first())
         .map(|p| p.index)
-        .or_else(|| info.programs.first().map(|p| p.index))
 }
 
-pub fn audio_track_indices(info: &ContainerInfo) -> Vec<usize> {
-    let reference = reference_program(info);
+/// The sound streams listed as tracks, with `video` the video stream asked for (see [`reference_program`]).
+pub fn audio_track_indices(info: &ContainerInfo, video: Option<usize>) -> Vec<usize> {
+    let reference = reference_program(info, video);
     let in_reference = |index: usize| {
         reference.is_some_and(|r| {
             info.programs
@@ -100,8 +111,8 @@ pub fn audio_track_indices(info: &ContainerInfo) -> Vec<usize> {
         .collect()
 }
 
-pub fn initial_audio_stream(info: &ContainerInfo) -> Option<&StreamInfo> {
-    let tracks = audio_track_indices(info);
+pub fn initial_audio_stream(info: &ContainerInfo, video: Option<usize>) -> Option<&StreamInfo> {
+    let tracks = audio_track_indices(info, video);
     let streams: Vec<&StreamInfo> = tracks.iter().filter_map(|&i| info.streams.get(i)).collect();
     streams
         .iter()
@@ -116,8 +127,8 @@ fn sink_caps() -> SinkCaps {
     SinkCaps::pcm(SINK_CHANNELS)
 }
 
-fn audio_candidates(info: &ContainerInfo) -> Vec<&StreamInfo> {
-    audio_track_indices(info)
+fn audio_candidates(info: &ContainerInfo, video: Option<usize>) -> Vec<&StreamInfo> {
+    audio_track_indices(info, video)
         .into_iter()
         .filter_map(|i| info.streams.get(i))
         .collect()
@@ -151,14 +162,15 @@ fn decoder_query<'a>(
 pub fn preferred_audio_stream(
     info: &ContainerInfo,
     provider: &dyn AudioDecoderProvider,
+    video: Option<usize>,
 ) -> Option<usize> {
-    let candidates = audio_candidates(info);
+    let candidates = audio_candidates(info, video);
     let descs = track_descs(&candidates);
     let has_decoder = decoder_query(&candidates, provider);
     let pick = audio_policy::choose_track(&descs, &sink_caps(), None, &has_decoder);
     pick.and_then(|i| candidates.get(i as usize))
         .map(|s| s.index)
-        .or_else(|| initial_audio_stream(info).map(|s| s.index))
+        .or_else(|| initial_audio_stream(info, video).map(|s| s.index))
         .or_else(|| info.best(StreamKind::Audio).map(|s| s.index))
 }
 
@@ -177,8 +189,9 @@ pub fn tracks_from_info(
     info: &ContainerInfo,
     media: &MediaInfoHandle,
     audio_provider: &dyn AudioDecoderProvider,
+    video: Option<usize>,
 ) {
-    let candidates = audio_candidates(info);
+    let candidates = audio_candidates(info, video);
     let descs = track_descs(&candidates);
     let sink = sink_caps();
     let has_decoder = decoder_query(&candidates, audio_provider);
@@ -518,7 +531,12 @@ impl MediaVideoDecoder {
         .ok_or_else(|| VideoError::OpenFailed("No video stream found".to_string()))?;
         let (decoder, path) = Self::pick_decoder(&providers, &video, hardware_disabled)?;
         let media = MediaInfoHandle::new();
-        tracks_from_info(&info, &media, providers.audio.as_ref());
+        tracks_from_info(
+            &info,
+            &media,
+            providers.audio.as_ref(),
+            providers.video_stream,
+        );
         let variants = adaptive
             .as_ref()
             .map(|a| a.map.variants.clone())
@@ -1495,11 +1513,12 @@ impl MediaAudioDecoder {
     ) -> Result<Self, MediaError> {
         let mut demuxer = providers.demuxer.open_cancellable(url, cancel)?;
         let info = demuxer.info().clone();
-        let tracks = audio_track_indices(&info);
-        let stream = preferred_audio_stream(&info, providers.audio.as_ref())
-            .and_then(|i| info.streams.get(i))
-            .cloned()
-            .ok_or_else(|| MediaError::Open("No audio stream found".into()))?;
+        let tracks = audio_track_indices(&info, providers.video_stream);
+        let stream =
+            preferred_audio_stream(&info, providers.audio.as_ref(), providers.video_stream)
+                .and_then(|i| info.streams.get(i))
+                .cloned()
+                .ok_or_else(|| MediaError::Open("No audio stream found".into()))?;
         providers
             .audio
             .supports(&stream)
@@ -1803,9 +1822,9 @@ mod tests {
             ..Default::default()
         };
         let media = MediaInfoHandle::new();
-        tracks_from_info(&info, &media, &FakeAudioProvider);
+        tracks_from_info(&info, &media, &FakeAudioProvider, None);
         assert_eq!(media.snapshot().audio_tracks.len(), 1);
-        assert_eq!(audio_track_indices(&info), vec![2]);
+        assert_eq!(audio_track_indices(&info, None), vec![2]);
     }
 
     #[test]
@@ -1818,7 +1837,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        assert_eq!(audio_track_indices(&info), vec![3]);
+        assert_eq!(audio_track_indices(&info, None), vec![3]);
     }
 
     #[test]
@@ -1831,7 +1850,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        assert_eq!(initial_audio_stream(&info).map(|s| s.index), Some(3));
+        assert_eq!(initial_audio_stream(&info, None).map(|s| s.index), Some(3));
     }
 
     #[test]
@@ -1846,7 +1865,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        assert_eq!(initial_audio_stream(&info).map(|s| s.index), Some(4));
+        assert_eq!(initial_audio_stream(&info, None).map(|s| s.index), Some(4));
     }
 
     struct BytesPayload(Vec<u8>);
@@ -2045,9 +2064,9 @@ mod tests {
             ..Default::default()
         };
         let provider = CodecAudioProvider(&["aac"]);
-        assert_eq!(preferred_audio_stream(&info, &provider), Some(2));
+        assert_eq!(preferred_audio_stream(&info, &provider, None), Some(2));
         let media = MediaInfoHandle::new();
-        tracks_from_info(&info, &media, &provider);
+        tracks_from_info(&info, &media, &provider, None);
         let snap = media.snapshot();
         assert!(snap.audio_tracks[0].unavailable.is_some());
         assert!(snap.audio_tracks[1].unavailable.is_none());
@@ -2064,9 +2083,9 @@ mod tests {
             ..Default::default()
         };
         let provider = RejectsStreamsProvider(&[1]);
-        assert_eq!(preferred_audio_stream(&info, &provider), Some(2));
+        assert_eq!(preferred_audio_stream(&info, &provider, None), Some(2));
         let media = MediaInfoHandle::new();
-        tracks_from_info(&info, &media, &provider);
+        tracks_from_info(&info, &media, &provider, None);
         let snap = media.snapshot();
         assert!(snap.audio_tracks[0].unavailable.is_some());
         assert!(snap.audio_tracks[1].unavailable.is_none());
@@ -2082,7 +2101,7 @@ mod tests {
             ..Default::default()
         };
         let provider = CodecAudioProvider(&["aac"]);
-        assert_eq!(preferred_audio_stream(&info, &provider), Some(2));
+        assert_eq!(preferred_audio_stream(&info, &provider, None), Some(2));
     }
 
     #[test]
@@ -2102,8 +2121,8 @@ mod tests {
             ..Default::default()
         };
         let provider = CodecAudioProvider(&["aac", "opus"]);
-        assert_eq!(audio_track_indices(&info), vec![3, 4]);
-        assert_eq!(preferred_audio_stream(&info, &provider), Some(4));
+        assert_eq!(audio_track_indices(&info, None), vec![3, 4]);
+        assert_eq!(preferred_audio_stream(&info, &provider, None), Some(4));
     }
 
     #[test]
@@ -2122,10 +2141,10 @@ mod tests {
             ..Default::default()
         };
         let provider = CodecAudioProvider(&["aac"]);
-        assert_eq!(audio_track_indices(&info), vec![2, 3]);
-        assert_eq!(preferred_audio_stream(&info, &provider), Some(3));
+        assert_eq!(audio_track_indices(&info, None), vec![2, 3]);
+        assert_eq!(preferred_audio_stream(&info, &provider, None), Some(3));
         let media = MediaInfoHandle::new();
-        tracks_from_info(&info, &media, &provider);
+        tracks_from_info(&info, &media, &provider, None);
         let snap = media.snapshot();
         assert_eq!(snap.audio_tracks.len(), 2);
         assert_eq!(snap.audio_tracks[0].id, "2");
@@ -2144,9 +2163,9 @@ mod tests {
             ..Default::default()
         };
         let provider = CodecAudioProvider(&["aac"]);
-        assert_eq!(preferred_audio_stream(&info, &provider), Some(2));
+        assert_eq!(preferred_audio_stream(&info, &provider, None), Some(2));
         let media = MediaInfoHandle::new();
-        tracks_from_info(&info, &media, &provider);
+        tracks_from_info(&info, &media, &provider, None);
         let snap = media.snapshot();
         assert_eq!(snap.audio_tracks.len(), 1);
         assert!(snap.audio_tracks[0].unavailable.is_some());
@@ -2705,7 +2724,7 @@ mod tests {
             streams: vec![video(0, 360), audio(1), audio(2)],
             ..Default::default()
         };
-        assert_eq!(audio_track_indices(&info), vec![1, 2]);
+        assert_eq!(audio_track_indices(&info, None), vec![1, 2]);
     }
 
     #[test]
@@ -3013,6 +3032,43 @@ mod tests {
         let double = pacing_wait(anchor, None, Duration::from_secs(4), 2.0, t0).unwrap();
         assert!(double < normal);
         assert!(double > Duration::from_millis(1600) && double <= Duration::from_millis(1700));
+    }
+
+    /// Regression: in a recording of two channels (programs without bitrates), choosing the second's video still played
+    /// and listed the first's sound: the listed sound was always the first program's.
+    #[test]
+    fn the_sound_listed_is_the_program_of_the_video_playing() {
+        let info = ContainerInfo {
+            streams: vec![video(0, 240), audio(1), video(2, 120), audio(3)],
+            programs: vec![
+                program(0, 0, None, vec![0, 1]),
+                program(1, 0, None, vec![2, 3]),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            audio_track_indices(&info, Some(2)),
+            vec![3],
+            "the second channel's sound"
+        );
+        assert_eq!(
+            initial_audio_stream(&info, Some(2)).map(|s| s.index),
+            Some(3)
+        );
+        assert_eq!(
+            preferred_audio_stream(&info, &FakeAudioProvider, Some(2)),
+            Some(3)
+        );
+        assert_eq!(
+            audio_track_indices(&info, Some(0)),
+            vec![1],
+            "the first channel's"
+        );
+        assert_eq!(
+            audio_track_indices(&info, None),
+            vec![1],
+            "nothing asked for: the best video's (the first)"
+        );
     }
 
     #[test]

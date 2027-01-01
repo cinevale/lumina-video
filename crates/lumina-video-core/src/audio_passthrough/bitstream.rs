@@ -41,14 +41,14 @@ impl BitstreamReader {
     ) -> Result<Self, MediaError> {
         let mut demuxer = providers.demuxer.open_cancellable(url, cancel)?;
         let info = demuxer.info().clone();
-        let stream = initial_audio_stream(&info)
+        let stream = initial_audio_stream(&info, providers.video_stream)
             .cloned()
             .ok_or_else(|| MediaError::Open("No audio stream found".into()))?;
         demuxer.set_active_streams(&[stream.index])?;
         Ok(Self {
             demuxer,
             stream,
-            audio_streams: audio_track_indices(&info),
+            audio_streams: audio_track_indices(&info, providers.video_stream),
             origin: info.origin(),
             relative,
         })

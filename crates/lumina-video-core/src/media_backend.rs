@@ -289,6 +289,8 @@ pub trait VideoDecode: Send {
     fn drain(&mut self);
     fn receive(&mut self) -> Result<Receive<DecodedVideo>, MediaError>;
     fn flush(&mut self);
+    /// Behind the clock: skip the frames no other frame needs, and the loop filter, to catch up (VLC's "hurry up").
+    fn set_hurry(&mut self, _hurry: bool) {}
 }
 
 pub trait AudioDecode: Send {

@@ -1200,6 +1200,27 @@ impl VideoDecode for FfmpegVideoDecode {
         self.decoder.send_eof().ok();
     }
 
+    fn set_hurry(&mut self, hurry: bool) {
+        let (frames, filter) = if hurry {
+            (
+                ffi::AVDiscard::AVDISCARD_NONREF,
+                ffi::AVDiscard::AVDISCARD_ALL,
+            )
+        } else {
+            (
+                ffi::AVDiscard::AVDISCARD_DEFAULT,
+                ffi::AVDiscard::AVDISCARD_DEFAULT,
+            )
+        };
+        // SAFETY: the decoder owns an opened AVCodecContext; skip_frame and skip_loop_filter are plain fields the
+        // decoder reads per frame, set here on the thread that decodes.
+        unsafe {
+            let ctx = self.decoder.as_mut_ptr();
+            (*ctx).skip_frame = frames;
+            (*ctx).skip_loop_filter = filter;
+        }
+    }
+
     fn receive(&mut self) -> Result<Receive<DecodedVideo>, MediaError> {
         loop {
             if let Some(frame) = self.filtered.pop_front() {

@@ -357,6 +357,15 @@ pub struct MediaVideoDecoder {
     /// is drained first): on a demuxer that switches at segment boundaries.
     boundary: Option<BoundarySwitch>,
     held: Option<Packet>,
+    /// Decoding slower than the picture plays: the decoder skips what it can, and still far behind, packets are
+    /// dropped up to the next keyframe (see [`keep_up_verdict`]).
+    hurry: bool,
+    catch_up: bool,
+    /// Where the decode rate is measured from (wall time, frame time), and whether pacing held a frame back since.
+    /// The rate, not lateness against the sound's clock: the clock waits for a picture that runs dry (so lateness
+    /// never shows), and at the start it can read ahead of the picture by a file's pre-roll.
+    rate_from: Option<(Instant, Duration)>,
+    waited: bool,
     pending: Option<VideoFrame>,
     anchor: Option<(Instant, Duration)>,
     /// The last frame pacing released, to spot a jump in the timestamps.
@@ -368,6 +377,24 @@ pub struct MediaVideoDecoder {
 }
 
 const PACING_LEAD: Duration = Duration::from_millis(300);
+/// How long the decode rate is measured over.
+const RATE_WINDOW: Duration = Duration::from_secs(1);
+/// Frames coming at less than this share of the speed (none held back) are behind; hurrying and still under
+/// [`CATCH_UP_RATE`], packets are dropped up to the next keyframe.
+const BEHIND_RATE: f64 = 0.95;
+const CATCH_UP_RATE: f64 = 0.6;
+
+/// Whether to hurry and whether to drop up to the next keyframe: at the end of a rate window, from the rate as a
+/// share of the speed and whether pacing held a frame back in it; `waited`: whether pacing held one back in the window
+/// so far (ahead, so hurrying can stop at once).
+fn keep_up_verdict(hurrying: bool, window: Option<(f64, bool)>, waited: bool) -> (bool, bool) {
+    match window {
+        Some((rate, false)) if rate < BEHIND_RATE => (true, hurrying && rate < CATCH_UP_RATE),
+        Some((_, true)) => (false, false),
+        None if waited => (false, false),
+        _ => (hurrying, false),
+    }
+}
 
 /// The decoder for a variant the demuxer starts at its next segment boundary.
 struct BoundarySwitch {
@@ -544,6 +571,10 @@ impl MediaVideoDecoder {
             adaptive,
             boundary: None,
             held: None,
+            hurry: false,
+            catch_up: false,
+            rate_from: None,
+            waited: false,
             pending: None,
             anchor: None,
             released_pts: None,
@@ -844,8 +875,10 @@ impl MediaVideoDecoder {
             .clock
             .get()
             .map(crate::audio::AudioHandle::position_for_sync);
+        self.keep_up(frame.pts, now);
         match pacing_wait(self.anchor, clock, frame.pts, self.speed, now) {
             Some(wait) => {
+                self.waited = true;
                 std::thread::sleep(wait.min(PACING_SLICE));
                 self.pending = Some(frame);
                 None
@@ -854,6 +887,42 @@ impl MediaVideoDecoder {
                 self.released_pts = Some(frame.pts);
                 Some(frame)
             }
+        }
+    }
+
+    /// Decoding slower than the picture plays (heavy video at a high speed): skip work rather than fall behind.
+    /// Behind shows as a frame late for the sound's clock, or, as the clock waits for the picture when it runs dry,
+    /// as frames coming slower than the speed with none held back by pacing (measured over [`RATE_WINDOW`]).
+    fn keep_up(&mut self, pts: Duration, now: Instant) {
+        let window = match self.rate_from {
+            Some((wall, from)) if now.saturating_duration_since(wall) >= RATE_WINDOW => {
+                let rate = pts.saturating_sub(from).as_secs_f64()
+                    / now.saturating_duration_since(wall).as_secs_f64();
+                self.rate_from = Some((now, pts));
+                Some((
+                    rate / f64::from(self.speed.max(0.01)),
+                    std::mem::take(&mut self.waited),
+                ))
+            }
+            Some(_) => None,
+            None => {
+                self.rate_from = Some((now, pts));
+                self.waited = false;
+                None
+            }
+        };
+        let (hurry, catch_up) = keep_up_verdict(self.hurry, window, self.waited);
+        if hurry != self.hurry {
+            tracing::debug!(
+                "video decoding {} (rate {window:?})",
+                if hurry { "hurries" } else { "back on time" }
+            );
+            self.hurry = hurry;
+            self.decoder.set_hurry(hurry);
+        }
+        if catch_up && !self.catch_up {
+            tracing::debug!("video behind (rate {window:?}): dropping up to the next keyframe");
+            self.catch_up = true;
         }
     }
 
@@ -899,6 +968,11 @@ impl MediaVideoDecoder {
             .seek(position.saturating_add(self.origin))
             .map_err(video_error)?;
         self.decoder.flush();
+        self.catch_up = false;
+        if self.hurry {
+            self.hurry = false;
+            self.decoder.set_hurry(false);
+        }
         self.hardware_errors = 0;
         self.hardware_silent_packets = 0;
         self.restart_key_tracking();
@@ -939,6 +1013,7 @@ impl MediaVideoDecoder {
         self.discard_until = resume.or(self.discard_until);
         self.pending = None;
         self.anchor = None;
+        self.rate_from = None;
         self.eof = false;
         self.eof_sent = false;
         self.hardware_disabled = true;
@@ -1080,7 +1155,10 @@ impl MediaVideoDecoder {
                             self.held = Some(p);
                             self.decoder.drain();
                         }
+                        Some(p) if p.stream == self.video.index && self.catch_up && !p.keyframe => {
+                        }
                         Some(p) if p.stream == self.video.index => {
+                            self.catch_up = false;
                             self.note_hdr10_plus(&p);
                             if let Err(e) = self.decoder.send(&p) {
                                 tracing::debug!("video packet rejected: {e}");
@@ -1125,17 +1203,20 @@ impl VideoDecoderBackend for MediaVideoDecoder {
 
     fn pause(&mut self) -> Result<(), VideoError> {
         self.anchor = None;
+        self.rate_from = None;
         Ok(())
     }
 
     fn resume(&mut self) -> Result<(), VideoError> {
         self.anchor = None;
+        self.rate_from = None;
         Ok(())
     }
 
     fn seek(&mut self, position: Duration) -> Result<(), VideoError> {
         self.pending = None;
         self.anchor = None;
+        self.rate_from = None;
         self.seek_raw(position)
     }
 
@@ -1245,6 +1326,7 @@ impl VideoDecoderBackend for MediaVideoDecoder {
         validate_speed(speed).map_err(VideoError::Generic)?;
         self.speed = speed;
         self.anchor = self.last_pts.map(|p| (Instant::now(), p));
+        self.rate_from = None;
         self.media.update(|m| m.speed = speed);
         Ok(())
     }
@@ -2577,6 +2659,229 @@ mod tests {
         assert!(pacing_wait(anchor, clock, ms(15_600), 4.0, t0).is_none());
         // Before the sound starts (a zero clock), the wall clock paces.
         assert!(pacing_wait(anchor, Some(Duration::ZERO), ms(15_000), 1.0, t0).is_some());
+    }
+
+    /// A decoder that remembers what it was told: packets sent (by pts), and whether to hurry.
+    struct Recording {
+        queued: Option<Duration>,
+        log: Arc<std::sync::Mutex<(Vec<i64>, Vec<bool>)>>,
+        /// How long decoding a frame takes.
+        slow: Duration,
+    }
+
+    impl VideoDecode for Recording {
+        fn send(&mut self, packet: &Packet) -> Result<(), crate::media_backend::MediaError> {
+            self.queued = Some(Duration::from_millis(packet.pts.unwrap_or(0) as u64));
+            self.log.lock().unwrap().0.push(packet.pts.unwrap_or(0));
+            Ok(())
+        }
+        fn drain(&mut self) {}
+        fn receive(
+            &mut self,
+        ) -> Result<Receive<crate::media_backend::DecodedVideo>, crate::media_backend::MediaError>
+        {
+            if self.queued.is_some() {
+                std::thread::sleep(self.slow);
+            }
+            let mut fake = FakeDecoder {
+                queued: self.queued.take(),
+                height: 360,
+            };
+            fake.receive()
+        }
+        fn flush(&mut self) {}
+        fn set_hurry(&mut self, hurry: bool) {
+            self.log.lock().unwrap().1.push(hurry);
+        }
+    }
+
+    struct RecordingProvider(Arc<std::sync::Mutex<(Vec<i64>, Vec<bool>)>>, Duration);
+
+    impl crate::media_backend::VideoDecoderProvider for RecordingProvider {
+        fn name(&self) -> &str {
+            "recording"
+        }
+        fn supports(&self, _: &StreamInfo) -> Result<(), String> {
+            Ok(())
+        }
+        fn supports_raw(&self, _: crate::media_backend::RawCodec) -> Result<(), String> {
+            Err("raw not supported".into())
+        }
+        fn open_raw(
+            &self,
+            _: &crate::media_backend::RawVideoSpec,
+        ) -> Result<crate::media_backend::RawVideoDecoder, crate::media_backend::MediaError>
+        {
+            Err(crate::media_backend::MediaError::Unsupported("raw".into()))
+        }
+        fn open(
+            &self,
+            _: &StreamInfo,
+            _: crate::media_backend::DecoderOptions,
+        ) -> Result<Box<dyn VideoDecode>, crate::media_backend::MediaError> {
+            Ok(Box::new(Recording {
+                queued: None,
+                log: Arc::clone(&self.0),
+                slow: self.1,
+            }))
+        }
+    }
+
+    /// 25 frames a second (pts in ms), a keyframe a second.
+    struct KeyEverySecond(ContainerInfo, i64);
+
+    impl Demuxer for KeyEverySecond {
+        fn info(&self) -> &ContainerInfo {
+            &self.0
+        }
+        fn read(&mut self) -> Result<Option<Packet>, crate::media_backend::MediaError> {
+            self.1 += 1;
+            Ok(Some(Packet {
+                stream: 0,
+                pts: Some(self.1 * 40),
+                dts: None,
+                duration: 40,
+                keyframe: self.1 % 25 == 0,
+                payload: Box::new(BytesPayload(vec![0u8; 64])),
+            }))
+        }
+        fn seek(&mut self, _: Duration) -> Result<(), crate::media_backend::MediaError> {
+            Ok(())
+        }
+        fn set_active_streams(
+            &mut self,
+            _: &[usize],
+        ) -> Result<(), crate::media_backend::MediaError> {
+            Ok(())
+        }
+    }
+
+    struct KeyEverySecondProvider(ContainerInfo);
+
+    impl crate::media_backend::DemuxerProvider for KeyEverySecondProvider {
+        fn name(&self) -> &str {
+            "keys"
+        }
+        fn open(&self, _: &str) -> Result<Box<dyn Demuxer>, crate::media_backend::MediaError> {
+            Ok(Box::new(KeyEverySecond(self.0.clone(), 0)))
+        }
+    }
+
+    fn keys_decoder(
+        log: &Arc<std::sync::Mutex<(Vec<i64>, Vec<bool>)>>,
+        slow: Duration,
+    ) -> MediaVideoDecoder {
+        let info = ContainerInfo {
+            streams: vec![video(0, 360)],
+            ..Default::default()
+        };
+        let providers = Arc::new(MediaProviders {
+            demuxer: Arc::new(KeyEverySecondProvider(info)),
+            hardware_video: Vec::new(),
+            software_video: Arc::new(RecordingProvider(Arc::clone(log), slow)),
+            audio: Arc::new(FakeAudioProvider),
+            subtitle: Arc::new(FakeSubtitleProvider),
+            video_stream: None,
+            deinterlace: Deinterlace::Off,
+        });
+        MediaVideoDecoder::open("fake://", providers).expect("open")
+    }
+
+    /// Regression: at the start of a file with a pre-roll the sound's clock read 3.3 s while the picture was at 0.4 s;
+    /// taken as 2.9 s late, the decoder dropped everything up to the keyframe at 5.7 s.
+    #[test]
+    fn a_sound_clock_ahead_at_the_start_drops_nothing() {
+        let log = Arc::new(std::sync::Mutex::new((Vec::new(), Vec::new())));
+        let clock = Arc::new(std::sync::OnceLock::new());
+        let sound = crate::audio::AudioHandle::new();
+        sound.set_audio_format(48_000, 2);
+        sound.set_audio_base_pts(Duration::from_millis(3_300));
+        sound.enable_playback_epoch();
+        sound.add_samples_played(1);
+        assert!(clock.set(sound).is_ok());
+        let mut decoder = keys_decoder(&log, Duration::ZERO).paced_by(clock);
+        let mut frames = 0;
+        while frames < 60 {
+            if decoder.decode_next().expect("decode").is_some() {
+                frames += 1;
+            }
+        }
+        let (sent, hurried) = log.lock().unwrap().clone();
+        assert!(hurried.is_empty(), "told to hurry: {hurried:?}");
+        assert!(
+            sent.windows(2).all(|w| w[1] == w[0] + 40),
+            "packets skipped: {sent:?}"
+        );
+    }
+
+    /// Software decoding of heavy video at 4x decoded every frame and fell ever further behind (the sound waiting for
+    /// it, so playback slowed). Frames slower than the speed make the decoder hurry, and still too slow, packets go
+    /// unsent up to the next keyframe.
+    #[test]
+    fn a_decoder_slower_than_the_speed_hurries_then_skips_to_a_keyframe() {
+        let log = Arc::new(std::sync::Mutex::new((Vec::new(), Vec::new())));
+        // 50 ms a frame (hurried or not) for 40 ms frames at 2x: 40 % of the speed.
+        let mut decoder = keys_decoder(&log, Duration::from_millis(50)).paced();
+        decoder.set_speed(2.0).expect("speed");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !log.lock().unwrap().0.windows(2).any(|w| w[1] > w[0] + 40) {
+            assert!(
+                Instant::now() < deadline,
+                "never skipped: {:?}",
+                log.lock().unwrap()
+            );
+            decoder.decode_next().expect("decode");
+        }
+        let (sent, hurried) = log.lock().unwrap().clone();
+        assert_eq!(hurried.first(), Some(&true), "hurried first: {hurried:?}");
+        let jump = sent.windows(2).find(|w| w[1] > w[0] + 40).expect("a skip");
+        assert_eq!(
+            jump[1] % 1_000,
+            0,
+            "the skip lands on a keyframe (one a second): {jump:?}"
+        );
+    }
+
+    /// With the sound clock waiting for a picture that runs dry, frames are never late for it: only their rate shows
+    /// the decoder can't keep up.
+    #[test]
+    fn frames_slower_than_the_speed_make_the_decoder_hurry_then_skip() {
+        assert_eq!(keep_up_verdict(false, None, false), (false, false));
+        assert_eq!(
+            keep_up_verdict(false, Some((0.7, false)), false),
+            (true, false),
+            "behind: hurry"
+        );
+        assert_eq!(
+            keep_up_verdict(true, Some((0.5, false)), false),
+            (true, true),
+            "still far behind: skip"
+        );
+        assert_eq!(
+            keep_up_verdict(false, Some((0.5, false)), false),
+            (true, false),
+            "hurry first"
+        );
+        assert_eq!(
+            keep_up_verdict(true, Some((0.9, true)), true),
+            (false, false),
+            "held back: on time"
+        );
+        assert_eq!(
+            keep_up_verdict(true, None, true),
+            (false, false),
+            "held back: on time"
+        );
+        assert_eq!(
+            keep_up_verdict(true, None, false),
+            (true, false),
+            "stays until shown on time"
+        );
+        assert_eq!(
+            keep_up_verdict(true, Some((0.97, false)), false),
+            (true, false),
+            "only just keeping up by hurrying: keeps hurrying"
+        );
     }
 
     #[test]

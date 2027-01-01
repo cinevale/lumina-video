@@ -54,13 +54,23 @@ fn hw_codec(kind: Kind) -> Codec {
 
 struct Plan {
     config: VideoDecoderConfig,
-    annex_b: AnnexB,
+    /// How packets become samples: Annex B for H.264 and HEVC; `None` passes them as they are (AV1's OBUs).
+    annex_b: Option<AnnexB>,
 }
 
 fn plan_for(stream: &StreamInfo, output: OutputPreference) -> Result<Plan, String> {
-    let kind = Kind::of(&stream.codec)
-        .ok_or_else(|| format!("hwmedia route plays H.264 and HEVC, not {}", stream.codec))?;
-    let headers = headers_of(kind, &stream.extradata);
+    let av1 = stream.codec == "av1";
+    let kind = if av1 {
+        None
+    } else {
+        Some(Kind::of(&stream.codec).ok_or_else(|| {
+            format!(
+                "hwmedia route plays H.264, HEVC and AV1, not {}",
+                stream.codec
+            )
+        })?)
+    };
+    let headers = kind.and_then(|kind| headers_of(kind, &stream.extradata));
     let depth = headers
         .as_ref()
         .map_or(0, |h| h.bit_depth)
@@ -75,25 +85,27 @@ fn plan_for(stream: &StreamInfo, output: OutputPreference) -> Result<Plan, Strin
         OutputPreference::Cpu(HwFormat::Nv12) if depth > 8 => OutputPreference::Cpu(HwFormat::P010),
         other => other,
     };
-    let sets = headers.as_ref().map(|h| h.sets.clone()).unwrap_or_default();
+    // AV1's configuration is the container's av1C record (Matroska's CodecPrivate, MP4's av1C box), as VideoToolbox
+    // takes it; H.264 and HEVC give their parameter sets.
+    let side_data = match &headers {
+        _ if av1 && !stream.extradata.is_empty() => vec![SideData::Raw(stream.extradata.clone())],
+        Some(h) if !h.sets.is_empty() => vec![SideData::ParameterSets(h.sets.clone())],
+        _ => Vec::new(),
+    };
     let config = VideoDecoderConfig {
-        codec: hw_codec(kind),
+        codec: kind.map_or(Codec::Av1, hw_codec),
         width: stream.width,
         height: stream.height,
         bit_depth: depth,
         packaging: Packaging::AnnexB,
-        side_data: if sets.is_empty() {
-            Vec::new()
-        } else {
-            vec![SideData::ParameterSets(sets)]
-        },
+        side_data,
         output,
         allow_not_hardware: false,
         ..Default::default()
     };
     Ok(Plan {
         config,
-        annex_b: AnnexB::new(kind, headers.as_ref()),
+        annex_b: kind.map(|kind| AnnexB::new(kind, headers.as_ref())),
     })
 }
 
@@ -398,7 +410,7 @@ struct HwmediaVideoDecode {
     pending: VecDeque<Chunk>,
     flush: Option<FlushId>,
     draining: bool,
-    annex_b: AnnexB,
+    annex_b: Option<AnnexB>,
     time_base: (i32, i32),
 }
 
@@ -407,10 +419,12 @@ impl HwmediaVideoDecode {
         let ticks = packet.pts.or(packet.dts).unwrap_or(0);
         // Signed: frames before the start (an edit list's lead-in) keep their negative time, so `receive` drops them.
         let pts_us = ticks_to_us(ticks, self.time_base).unwrap_or(0);
-        let (data, key) = self
-            .annex_b
-            .access_unit(packet.bytes(), packet.keyframe)
-            .map_err(MediaError::Decode)?;
+        let (data, key) = match &self.annex_b {
+            Some(annex_b) => annex_b
+                .access_unit(packet.bytes(), packet.keyframe)
+                .map_err(MediaError::Decode)?,
+            None => (packet.bytes().to_vec(), packet.keyframe),
+        };
         Ok(Chunk::new(data, pts_us, key))
     }
 
@@ -489,15 +503,73 @@ impl VideoDecode for HwmediaVideoDecode {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn drm_fourccs_map_to_lumina_formats() {
         let fourcc = |c: &[u8; 4]| u32::from_le_bytes(*c);
         assert_eq!(drm_pixel_format(fourcc(b"P010")), Some(PixelFormat::P010));
         assert_eq!(drm_pixel_format(fourcc(b"NV12")), Some(PixelFormat::Nv12));
         assert_eq!(drm_pixel_format(fourcc(b"P016")), None);
+    }
+
+    fn video(codec: &str, extradata: Vec<u8>, bit_depth: Option<u8>) -> StreamInfo {
+        StreamInfo {
+            index: 0,
+            kind: crate::media_backend::StreamKind::Video,
+            codec: codec.into(),
+            extradata,
+            native: crate::media_backend::NativeHandle::default(),
+            profile: None,
+            bit_depth,
+            language: None,
+            title: None,
+            default: true,
+            forced: false,
+            hearing_impaired: false,
+            bitmap_subtitle: false,
+            width: 3840,
+            height: 2160,
+            frame_rate: Some(24.0),
+            pixel_aspect_ratio: None,
+            channels: 0,
+            sample_rate: 0,
+            bit_rate: 0,
+            time_base: (1, 1000),
+            start_time: None,
+        }
+    }
+
+    /// AV1 went to software even where VideoToolbox decodes it (Apple M3 and later): this route only knew H.264 and
+    /// HEVC. It now goes to hwmedia as the container stores it, the av1C record as the configuration.
+    #[test]
+    fn av1_plans_for_the_hardware_decoder_with_its_av1c_record() {
+        // av1C: version 1, main profile, level 5.1, 8 bit 4:2:0.
+        let av1c = vec![0x81, 0x0d, 0x0c, 0x00];
+        let plan = plan_for(
+            &video("av1", av1c.clone(), Some(8)),
+            OutputPreference::Native,
+        )
+        .expect("AV1 is planned for hardware");
+        assert_eq!(plan.config.codec, Codec::Av1);
+        assert_eq!(plan.config.side_data, vec![SideData::Raw(av1c)]);
+        assert_eq!(plan.config.bit_depth, 8);
+        // 10 bit is planned as 10 bit; 12 bit isn't.
+        let ten = plan_for(
+            &video("av1", Vec::new(), Some(10)),
+            OutputPreference::Native,
+        )
+        .unwrap();
+        assert_eq!(ten.config.bit_depth, 10);
+        assert!(ten.config.side_data.is_empty());
+        assert!(plan_for(
+            &video("av1", Vec::new(), Some(12)),
+            OutputPreference::Native
+        )
+        .is_err());
+        assert!(plan_for(&video("vp9", Vec::new(), Some(8)), OutputPreference::Native).is_err());
     }
 }

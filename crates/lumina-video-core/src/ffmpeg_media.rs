@@ -1,4 +1,5 @@
 use std::any::Any;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -9,9 +10,9 @@ use ffmpeg_next::ffi;
 use crate::audio::AudioSamples;
 use crate::media_backend::{
     ticks_to_duration, AudioDecode, AudioDecoderProvider, AudioOutput, ChapterInfo, ContainerInfo,
-    DecodedVideo, DecoderOptions, Demuxer, DemuxerProvider, MediaError, MediaProviders,
-    NativeHandle, Packet, PacketFactory, PacketPayload, ProgramInfo, RawCodec, RawVideoDecoder,
-    RawVideoSpec, Receive, StreamInfo, StreamKind, SubtitleCue, SubtitleDecode,
+    DecodedVideo, DecoderOptions, Deinterlace, Demuxer, DemuxerProvider, MediaError,
+    MediaProviders, NativeHandle, Packet, PacketFactory, PacketPayload, ProgramInfo, RawCodec,
+    RawVideoDecoder, RawVideoSpec, Receive, StreamInfo, StreamKind, SubtitleCue, SubtitleDecode,
     SubtitleDecoderProvider, VideoDecode, VideoDecoderProvider,
 };
 use crate::video::{CpuFrame, DecodedFrame, PixelFormat, Plane};
@@ -23,6 +24,8 @@ pub fn providers() -> MediaProviders {
         software_video: Arc::new(FfmpegVideoProvider),
         audio: Arc::new(FfmpegAudioProvider),
         subtitle: Arc::new(FfmpegSubtitleProvider),
+        video_stream: None,
+        deinterlace: Deinterlace::Off,
     }
 }
 
@@ -638,6 +641,19 @@ impl VideoDecoderProvider for FfmpegVideoProvider {
             .map_err(|why| format!("{why} ({})", stream.codec))
     }
 
+    fn interlaced(&self, stream: &StreamInfo) -> bool {
+        let Ok(params) = parameters_of(stream) else {
+            return false;
+        };
+        // SAFETY: params owns its AVCodecParameters for this borrow; field_order is plain data set by avformat.
+        let order = unsafe { (*params.as_ptr()).field_order };
+        !matches!(
+            order,
+            ffmpeg::ffi::AVFieldOrder::AV_FIELD_UNKNOWN
+                | ffmpeg::ffi::AVFieldOrder::AV_FIELD_PROGRESSIVE
+        )
+    }
+
     fn supports_raw(&self, codec: RawCodec) -> Result<(), String> {
         software_decoder(raw_codec_id(codec)).map(|_| ())
     }
@@ -664,6 +680,9 @@ impl VideoDecoderProvider for FfmpegVideoProvider {
                 decoder,
                 scaler: None,
                 time_base: (1, 1_000_000),
+                deinterlace: Deinterlace::Off,
+                deinterlacer: None,
+                filtered: VecDeque::new(),
             }),
             packets: Box::new(FfPacketFactory::new()),
         })
@@ -688,6 +707,9 @@ impl VideoDecoderProvider for FfmpegVideoProvider {
             decoder,
             scaler: None,
             time_base: stream.time_base,
+            deinterlace: options.deinterlace,
+            deinterlacer: None,
+            filtered: VecDeque::new(),
         }))
     }
 }
@@ -918,6 +940,88 @@ struct FfmpegVideoDecode {
     decoder: ffmpeg::decoder::Video,
     scaler: Option<ffmpeg::software::scaling::Context>,
     time_base: (i32, i32),
+    deinterlace: Deinterlace,
+    /// Built at the first frame it applies to; dropped on a flush (seek) so no old field reaches the new place.
+    deinterlacer: Option<Deinterlacer>,
+    /// Frames out of the deinterlacer, in order, before the decoder's next.
+    filtered: VecDeque<ffmpeg::frame::Video>,
+}
+
+/// FFmpeg's bwdif (VLC's and mpv's usual choice), one frame out per frame in, for frames of one format and size.
+struct Deinterlacer {
+    graph: ffmpeg::filter::Graph,
+    input: (ffmpeg::format::Pixel, u32, u32),
+}
+
+impl Deinterlacer {
+    fn new(frame: &ffmpeg::frame::Video, time_base: (i32, i32)) -> Result<Self, MediaError> {
+        let filter_error = |e: ffmpeg::Error| MediaError::Decode(format!("deinterlacer: {e}"));
+        let mut graph = ffmpeg::filter::Graph::new();
+        let aspect = frame.aspect_ratio();
+        let (aspect_num, aspect_den) = if aspect.numerator() > 0 && aspect.denominator() > 0 {
+            (aspect.numerator(), aspect.denominator())
+        } else {
+            (1, 1)
+        };
+        let args = format!(
+            "video_size={}x{}:pix_fmt={}:time_base={}/{}:pixel_aspect={aspect_num}/{aspect_den}",
+            frame.width(),
+            frame.height(),
+            ffmpeg::ffi::AVPixelFormat::from(frame.format()) as i32,
+            time_base.0,
+            time_base.1.max(1),
+        );
+        let (Some(buffer), Some(sink)) = (
+            ffmpeg::filter::find("buffer"),
+            ffmpeg::filter::find("buffersink"),
+        ) else {
+            return Err(MediaError::Unsupported(
+                "FFmpeg has no buffer filters".into(),
+            ));
+        };
+        graph.add(&buffer, "in", &args).map_err(filter_error)?;
+        graph.add(&sink, "out", "").map_err(filter_error)?;
+        graph
+            .output("in", 0)
+            .and_then(|p| p.input("out", 0))
+            .and_then(|p| p.parse("bwdif=mode=send_frame:parity=auto:deint=all"))
+            .map_err(filter_error)?;
+        graph.validate().map_err(filter_error)?;
+        Ok(Self {
+            graph,
+            input: (frame.format(), frame.width(), frame.height()),
+        })
+    }
+
+    /// Gives it `frame` (or the end, with `None`) and moves what it has ready to `out`.
+    fn run(
+        &mut self,
+        frame: Option<&ffmpeg::frame::Video>,
+        out: &mut VecDeque<ffmpeg::frame::Video>,
+    ) -> Result<(), MediaError> {
+        let filter_error = |e: ffmpeg::Error| MediaError::Decode(format!("deinterlacer: {e}"));
+        let Some(mut source) = self.graph.get("in") else {
+            return Err(MediaError::Decode("deinterlacer has no input".into()));
+        };
+        match frame {
+            Some(frame) => source.source().add(frame).map_err(filter_error)?,
+            None => source.source().flush().map_err(filter_error)?,
+        }
+        let Some(mut sink) = self.graph.get("out") else {
+            return Err(MediaError::Decode("deinterlacer has no output".into()));
+        };
+        loop {
+            let mut filtered = ffmpeg::frame::Video::empty();
+            match sink.sink().frame(&mut filtered) {
+                Ok(()) => out.push_back(filtered),
+                Err(ffmpeg::Error::Eof) => return Ok(()),
+                Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::error::EAGAIN => {
+                    return Ok(())
+                }
+                Err(e) => return Err(filter_error(e)),
+            }
+        }
+    }
 }
 
 // SAFETY: the decoder and scaler are owned by this value alone and are only used
@@ -925,6 +1029,25 @@ struct FfmpegVideoDecode {
 unsafe impl Send for FfmpegVideoDecode {}
 
 impl FfmpegVideoDecode {
+    /// A decoded (or deinterlaced) frame as lumina's.
+    fn item(&mut self, frame: &ffmpeg::frame::Video) -> Result<Receive<DecodedVideo>, MediaError> {
+        let ts = frame.timestamp().or(frame.pts()).unwrap_or(0);
+        let pts = ticks_to_duration(ts, self.time_base).unwrap_or(Duration::ZERO);
+        Ok(Receive::Item(DecodedVideo {
+            pts,
+            side: frame_side_data(frame),
+            frame: DecodedFrame::Cpu(self.convert(frame)?),
+        }))
+    }
+
+    /// Ends the deinterlacer, if any: the frame it holds for its neighbour comes out into `filtered`.
+    fn end_deinterlacer(&mut self) -> Result<(), MediaError> {
+        match self.deinterlacer.take() {
+            Some(mut d) => d.run(None, &mut self.filtered),
+            None => Ok(()),
+        }
+    }
+
     fn convert(&mut self, frame: &ffmpeg::frame::Video) -> Result<CpuFrame, MediaError> {
         match frame.format() {
             // yuvj420p is yuv420p in full range; copy_planes carries the range on the frame.
@@ -1012,27 +1135,56 @@ impl VideoDecode for FfmpegVideoDecode {
     }
 
     fn receive(&mut self) -> Result<Receive<DecodedVideo>, MediaError> {
-        let mut frame = ffmpeg::frame::Video::empty();
-        match self.decoder.receive_frame(&mut frame) {
-            Ok(()) => {
-                let ts = frame.timestamp().or(frame.pts()).unwrap_or(0);
-                let pts = ticks_to_duration(ts, self.time_base).unwrap_or(Duration::ZERO);
-                Ok(Receive::Item(DecodedVideo {
-                    pts,
-                    side: frame_side_data(&frame),
-                    frame: DecodedFrame::Cpu(self.convert(&frame)?),
-                }))
+        loop {
+            if let Some(frame) = self.filtered.pop_front() {
+                return self.item(&frame);
             }
-            Err(ffmpeg::Error::Eof) => Ok(Receive::Finished),
-            Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::error::EAGAIN => {
-                Ok(Receive::NeedInput)
+            let mut frame = ffmpeg::frame::Video::empty();
+            match self.decoder.receive_frame(&mut frame) {
+                Ok(()) => {
+                    let applies = match self.deinterlace {
+                        Deinterlace::Off => false,
+                        Deinterlace::Auto => frame.is_interlaced(),
+                        Deinterlace::On => true,
+                    };
+                    if !applies {
+                        // The frame held back for its neighbour comes out first, in order.
+                        self.end_deinterlacer()?;
+                        if self.filtered.is_empty() {
+                            return self.item(&frame);
+                        }
+                        self.filtered.push_back(frame);
+                        continue;
+                    }
+                    let same = self.deinterlacer.as_ref().is_some_and(|d| {
+                        d.input == (frame.format(), frame.width(), frame.height())
+                    });
+                    if !same {
+                        self.end_deinterlacer()?;
+                        self.deinterlacer = Some(Deinterlacer::new(&frame, self.time_base)?);
+                    }
+                    if let Some(d) = self.deinterlacer.as_mut() {
+                        d.run(Some(&frame), &mut self.filtered)?;
+                    }
+                }
+                Err(ffmpeg::Error::Eof) => {
+                    if self.deinterlacer.is_none() {
+                        return Ok(Receive::Finished);
+                    }
+                    self.end_deinterlacer()?;
+                }
+                Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::error::EAGAIN => {
+                    return Ok(Receive::NeedInput)
+                }
+                Err(e) => return Err(MediaError::Decode(format!("decode: {e}"))),
             }
-            Err(e) => Err(MediaError::Decode(format!("decode: {e}"))),
         }
     }
 
     fn flush(&mut self) {
         self.decoder.flush();
+        self.deinterlacer = None;
+        self.filtered.clear();
     }
 }
 
@@ -1476,6 +1628,123 @@ mod tests {
     }
 
     use super::*;
+
+    /// Every frame of `file`'s best video stream, decoded with `deinterlace`, with its time.
+    fn decode_all(file: &str, deinterlace: Deinterlace) -> Vec<(Duration, CpuFrame)> {
+        let path = format!("{}/tests/fixtures/{file}", env!("CARGO_MANIFEST_DIR"));
+        let mut demuxer = FfmpegDemuxerProvider::default().open(&path).expect("open");
+        let stream = demuxer
+            .info()
+            .best(StreamKind::Video)
+            .expect("video")
+            .clone();
+        demuxer.set_active_streams(&[stream.index]).expect("active");
+        let options = DecoderOptions {
+            threads: 1,
+            deinterlace,
+        };
+        let mut decoder = FfmpegVideoProvider.open(&stream, options).expect("decoder");
+        let mut frames = Vec::new();
+        let take = |decoder: &mut Box<dyn VideoDecode>, frames: &mut Vec<(Duration, CpuFrame)>| loop {
+            match decoder.receive().expect("decodes") {
+                Receive::Item(DecodedVideo {
+                    pts,
+                    frame: DecodedFrame::Cpu(cpu),
+                    ..
+                }) => frames.push((pts, cpu)),
+                Receive::Item(_) => panic!("software frames are on the CPU"),
+                Receive::NeedInput | Receive::Finished => return,
+            }
+        };
+        while let Some(packet) = demuxer.read().expect("reads") {
+            if packet.stream == stream.index {
+                decoder.send(&packet).expect("sends");
+                take(&mut decoder, &mut frames);
+            }
+        }
+        decoder.drain();
+        take(&mut decoder, &mut frames);
+        frames
+    }
+
+    /// How much neighbouring rows disagree with the rows between them (interlacing's comb), averaged over the luma.
+    fn combing(frame: &CpuFrame) -> f64 {
+        let plane = &frame.planes[0];
+        let (w, h) = (frame.width as usize, frame.height as usize);
+        let row = |y: usize| &plane.data[y * plane.stride..y * plane.stride + w];
+        let mut total = 0.0;
+        for y in 1..h - 1 {
+            for x in 0..w {
+                let between = (f64::from(row(y - 1)[x]) + f64::from(row(y + 1)[x])) / 2.0;
+                total += (f64::from(row(y)[x]) - between).abs();
+            }
+        }
+        total / ((h - 2) * w) as f64
+    }
+
+    /// Fixture: `ffmpeg -f lavfi -i testsrc2=size=320x240:rate=50 -t 1 -vf
+    /// "tinterlace=mode=interleave_top,setfield=tff" -c:v libx264 -preset veryfast -crf 18 -flags +ildct+ilme
+    /// -x264-params tff=1 -pix_fmt yuv420p interlaced_h264.mkv`: 25 interlaced frames of moving pictures, each
+    /// weaving two moments.
+    #[test]
+    fn deinterlacing_takes_the_comb_out_of_interlaced_frames_and_keeps_them_all() {
+        assert!(FfmpegVideoProvider.interlaced(&video_stream("interlaced_h264.mkv")));
+        assert!(!FfmpegVideoProvider.interlaced(&video_stream("counter_h264.mkv")));
+        let woven = decode_all("interlaced_h264.mkv", Deinterlace::Off);
+        let clean = decode_all("interlaced_h264.mkv", Deinterlace::On);
+        let auto = decode_all("interlaced_h264.mkv", Deinterlace::Auto);
+        assert_eq!(woven.len(), 25);
+        assert_eq!(
+            clean.len(),
+            woven.len(),
+            "one frame out per frame in, the last one included"
+        );
+        assert_eq!(auto.len(), woven.len());
+        let times =
+            |frames: &[(Duration, CpuFrame)]| frames.iter().map(|(t, _)| *t).collect::<Vec<_>>();
+        assert_eq!(times(&clean), times(&woven), "the same times");
+        let comb = |frames: &[(Duration, CpuFrame)]| {
+            frames.iter().map(|(_, f)| combing(f)).sum::<f64>() / frames.len() as f64
+        };
+        let (before, after, auto_after) = (comb(&woven), comb(&clean), comb(&auto));
+        eprintln!("combing: {before:.2} woven, {after:.2} deinterlaced, {auto_after:.2} auto");
+        assert!(after < before / 2.0, "{before:.2} -> {after:.2}");
+        assert!(
+            (auto_after - after).abs() < 0.01,
+            "Auto deinterlaces frames flagged interlaced"
+        );
+        // Auto leaves progressive video alone: the same pixels as off.
+        let progressive = decode_all("counter_h264.mkv", Deinterlace::Off);
+        let auto_progressive = decode_all("counter_h264.mkv", Deinterlace::Auto);
+        assert_eq!(progressive.len(), auto_progressive.len());
+        assert!(progressive
+            .iter()
+            .zip(&auto_progressive)
+            .all(|((_, a), (_, b))| a.planes[0].data == b.planes[0].data));
+    }
+
+    /// Fixture: `ffmpeg -f lavfi -i testsrc=size=320x180:rate=25 -f lavfi -i smptebars=size=160x90:rate=25 -map 0
+    /// -map 1 -t 1 -c:v libx264 -preset veryfast -pix_fmt yuv420p two_video_streams.mkv`.
+    #[test]
+    fn the_video_stream_asked_for_is_chosen_when_its_a_video_stream() {
+        let path = format!(
+            "{}/tests/fixtures/two_video_streams.mkv",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let demuxer = FfmpegDemuxerProvider::default().open(&path).expect("open");
+        let info = demuxer.info();
+        let size = |asked| {
+            crate::media_decoder::chosen_video_stream(info, asked)
+                .map(|s| (s.index, s.width, s.height))
+        };
+        assert_eq!(size(None), Some((0, 320, 180)), "the best");
+        assert_eq!(size(Some(1)), Some((1, 160, 90)));
+        assert_eq!(
+            size(Some(7)),
+            Some((0, 320, 180)),
+            "no such stream: the best"
+        );
+    }
 
     fn video_stream(file: &str) -> StreamInfo {
         let path = format!("{}/tests/fixtures/{file}", env!("CARGO_MANIFEST_DIR"));

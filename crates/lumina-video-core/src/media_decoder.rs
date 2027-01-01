@@ -9,8 +9,8 @@ use crate::audio_policy::{self, AudioCodec, Playability, SinkCaps, TrackDesc};
 use crate::decode_path::{DecodePathInfo, DecodePathReason, StreamParams};
 use crate::media_backend::{
     ticks_to_duration, AudioDecode, AudioDecoderProvider, AudioOutput, ContainerInfo,
-    DecoderOptions, Demuxer, MediaError, MediaProviders, Packet, RawVideoDecoder, RawVideoSpec,
-    Receive, StreamInfo, StreamKind, SubtitleDecode, VideoDecode,
+    DecoderOptions, Deinterlace, Demuxer, MediaError, MediaProviders, Packet, RawVideoDecoder,
+    RawVideoSpec, Receive, StreamInfo, StreamKind, SubtitleDecode, VideoDecode,
 };
 use crate::media_info::{
     normalize_language, strip_markup, subtitle_flags_from_title, validate_speed, AudioTrack,
@@ -160,6 +160,17 @@ pub fn preferred_audio_stream(
         .map(|s| s.index)
         .or_else(|| initial_audio_stream(info).map(|s| s.index))
         .or_else(|| info.best(StreamKind::Audio).map(|s| s.index))
+}
+
+/// The video stream to play: the one asked for when it's a video stream in `info`, else the best.
+pub fn chosen_video_stream(info: &ContainerInfo, asked: Option<usize>) -> Option<&StreamInfo> {
+    asked
+        .and_then(|i| {
+            info.streams
+                .iter()
+                .find(|s| s.index == i && s.kind == StreamKind::Video)
+        })
+        .or_else(|| info.best(StreamKind::Video))
 }
 
 pub fn tracks_from_info(
@@ -418,7 +429,7 @@ impl MediaVideoDecoder {
                 .and_then(|&p| program_video_stream(&info, p))
                 .and_then(|i| info.streams.get(i))
                 .cloned(),
-            None => info.best(StreamKind::Video).cloned(),
+            None => chosen_video_stream(&info, providers.video_stream).cloned(),
         }
         .ok_or_else(|| VideoError::OpenFailed("No video stream found".to_string()))?;
         let (decoder, path) = Self::pick_decoder(&providers, &video, hardware_disabled)?;
@@ -495,8 +506,18 @@ impl MediaVideoDecoder {
             threads: std::thread::available_parallelism()
                 .map(|n| n.get().min(8))
                 .unwrap_or(2),
+            deinterlace: providers.deinterlace,
         };
-        let mut reason = if hardware_disabled {
+        // Deinterlacing is done on the CPU: a stream it applies to skips hardware decoding.
+        let deinterlacing = match providers.deinterlace {
+            Deinterlace::Off => false,
+            Deinterlace::Auto => providers.software_video.interlaced(video),
+            Deinterlace::On => true,
+        };
+        let hardware_disabled = hardware_disabled || deinterlacing;
+        let mut reason = if deinterlacing {
+            DecodePathReason::CapabilityQuery("deinterlacing decodes in software".into())
+        } else if hardware_disabled {
             DecodePathReason::HardwareDisabledByHost
         } else if providers.hardware_video.is_empty() {
             DecodePathReason::CapabilityQuery("no hardware decoder on this platform".into())
@@ -767,6 +788,7 @@ impl MediaVideoDecoder {
             threads: std::thread::available_parallelism()
                 .map(|n| n.get().min(8))
                 .unwrap_or(2),
+            deinterlace: self.providers.deinterlace,
         };
         let decoder = self
             .providers
@@ -1824,6 +1846,8 @@ mod tests {
             software_video: Arc::new(FakeVideoProvider),
             audio: Arc::new(FakeAudioProvider),
             subtitle: Arc::new(FakeSubtitleProvider),
+            video_stream: None,
+            deinterlace: Deinterlace::Off,
         })
     }
 
@@ -1970,6 +1994,8 @@ mod tests {
             software_video: Arc::new(FakeVideoProvider),
             audio: Arc::new(FakeAudioProvider),
             subtitle: Arc::new(FakeSubtitleProvider),
+            video_stream: None,
+            deinterlace: Deinterlace::Off,
         })
     }
 

@@ -244,6 +244,18 @@ pub const AUDIO_QUEUE_PACKETS: usize = 2048;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DecoderOptions {
     pub threads: usize,
+    /// Whether the software decoder deinterlaces what it decodes.
+    pub deinterlace: Deinterlace,
+}
+
+/// VLC's Deinterlace: off; Auto, only frames flagged interlaced; or On, every frame. Deinterlacing is done on the
+/// CPU (FFmpeg's bwdif, one frame out per frame in), so a stream it applies to is decoded in software.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Deinterlace {
+    #[default]
+    Off,
+    Auto,
+    On,
 }
 
 #[derive(Debug)]
@@ -327,6 +339,10 @@ pub trait VideoDecoderProvider: Send + Sync {
         None
     }
     fn supports(&self, stream: &StreamInfo) -> Result<(), String>;
+    /// Whether the stream says its pictures are interlaced (for [`Deinterlace::Auto`]); false when unknown.
+    fn interlaced(&self, _stream: &StreamInfo) -> bool {
+        false
+    }
     fn supports_raw(&self, codec: RawCodec) -> Result<(), String>;
     fn open_raw(&self, spec: &RawVideoSpec) -> Result<RawVideoDecoder, MediaError>;
     fn open(
@@ -358,6 +374,11 @@ pub struct MediaProviders {
     pub software_video: Arc<dyn VideoDecoderProvider>,
     pub audio: Arc<dyn AudioDecoderProvider>,
     pub subtitle: Arc<dyn SubtitleDecoderProvider>,
+    /// The video stream to play, by its index in the container (VLC's Video Track); `None`, or one that isn't a
+    /// video stream there, is the best one. Not for adaptive streams, which choose their own.
+    pub video_stream: Option<usize>,
+    /// Whether video is deinterlaced.
+    pub deinterlace: Deinterlace,
 }
 
 #[cfg(all(

@@ -2179,7 +2179,9 @@ impl FrameScheduler {
             // rebase, creating a permanent A/V content offset.
             if self.use_audio_as_sync_master {
                 if let Some(ref audio) = self.audio_handle {
-                    audio.start_playback_epoch();
+                    // A resume keeps the running epoch: its count since the base is still right (nothing is counted
+                    // while paused), and zeroing it would send the clock back to the base. Opens and seeks clear it.
+                    audio.enable_playback_epoch();
                     tracing::debug!(
                         "Clock started at frame PTS {:?}, audio epoch synchronized",
                         frame_pts
@@ -4160,6 +4162,37 @@ mod tests {
         assert_eq!(rig.present(), Some(STEP));
         rig.play_audio(STEP);
         assert_eq!(rig.present(), Some(STEP * 2));
+    }
+
+    /// Regression: a resume restarted the audio epoch, which zeroes the sound played since the last start but
+    /// keeps its base, so the clock went back to where playback had started while the sound carried on from the
+    /// pause. The picture froze until the clock caught up (as long as had played before the pause), the sound
+    /// running that far ahead. Now a resume keeps the clock where the pause left it.
+    #[test]
+    fn a_resume_keeps_the_audio_clock_where_the_pause_left_it() {
+        let mut rig = Rig::new(Duration::ZERO, Duration::ZERO);
+        rig.decode(100);
+        assert_eq!(rig.present(), Some(Duration::ZERO));
+        for _ in 0..25 {
+            rig.play_audio(STEP);
+            rig.present();
+        }
+        let paused_at = rig.audio.position_for_sync();
+        assert_eq!(paused_at, STEP * 25);
+        rig.scheduler.pause();
+        rig.scheduler.start();
+        rig.present();
+        assert_eq!(
+            rig.audio.position_for_sync(),
+            paused_at,
+            "the clock moved on resume"
+        );
+        rig.play_audio(STEP);
+        assert_eq!(
+            rig.present(),
+            Some(STEP * 26),
+            "the picture didn't follow the sound"
+        );
     }
 
     /// The frame due at media position `pos` for frames every `STEP` from 0: the nearest one, from the media

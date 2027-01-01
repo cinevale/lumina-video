@@ -646,7 +646,61 @@ impl DemuxerProvider for ByteSourceDemuxerProvider {
     }
 }
 
-/// An MPEG-TS stream read from `source` as it arrives, for lumina's HLS ([`crate::hls`]): the segments of the variant
+/// Decrypts HLS's `METHOD=AES-128` (AES-128-CBC) in place, with FFmpeg's AES. `whole`: `data` is the whole segment
+/// and its PKCS#7 padding comes off (a wrong key shows there); else it's a prefix, decrypted up to its last whole
+/// block, for a probe.
+pub(crate) fn aes_128_cbc_decrypt(
+    key: &[u8; 16],
+    iv: &[u8; 16],
+    data: &mut Vec<u8>,
+    whole: bool,
+) -> Result<(), String> {
+    if whole && (data.is_empty() || data.len() % 16 != 0) {
+        return Err(format!("{} encrypted bytes, not whole blocks", data.len()));
+    }
+    data.truncate(data.len() / 16 * 16);
+    let blocks =
+        std::ffi::c_int::try_from(data.len() / 16).map_err(|_| "segment too big".to_owned())?;
+    let mut iv = *iv;
+    // SAFETY: the context is checked non-null before use and freed once; `key` is 16 bytes (128 bits), and `data`
+    // holds `blocks` 16-byte blocks, decrypted in place, which av_aes_crypt allows (dst may equal src); `iv` is 16
+    // bytes it updates.
+    unsafe {
+        let aes = ffi::av_aes_alloc();
+        if aes.is_null() {
+            return Err("no memory for AES".into());
+        }
+        let ok = ffi::av_aes_init(aes, key.as_ptr(), 128, 1) >= 0;
+        if ok {
+            let at = data.as_mut_ptr();
+            ffi::av_aes_crypt(aes, at, at, blocks, iv.as_mut_ptr(), 1);
+        }
+        ffi::av_free(aes.cast());
+        if !ok {
+            return Err("AES key refused".into());
+        }
+    }
+    if whole {
+        let pad = usize::from(data.last().copied().unwrap_or(0));
+        let body = data
+            .len()
+            .checked_sub(pad)
+            .filter(|_| (1..=16).contains(&pad));
+        match body {
+            Some(body)
+                if data
+                    .get(body..)
+                    .is_some_and(|tail| tail.iter().all(|&b| usize::from(b) == pad)) =>
+            {
+                data.truncate(body);
+            }
+            _ => return Err("decryption failed (wrong key?)".into()),
+        }
+    }
+    Ok(())
+}
+
+/// An MPEG-TS or fMP4 stream read from `source` as it arrives, for lumina's HLS ([`crate::hls`]): the segments of the variant
 /// playing, one after another. Each packet comes with its byte position in the stream, which tells the segment it's
 /// from. `stop` ends a read that's waiting for bytes.
 pub(crate) struct TsStream {
@@ -673,6 +727,11 @@ impl TsStream {
             move || stop.load(Ordering::Acquire),
         )
         .map_err(|e| failed(&e))?;
+        // Raw AAC or AC-3 segments time themselves in an ID3 tag FFmpeg's demuxers for them don't read.
+        let format = input.format().name().to_owned();
+        if !(format == "mpegts" || format.starts_with("mov,")) {
+            return Err(MediaError::Open(format!("HLS segments in {format}")));
+        }
         let info = container_info(&input);
         Ok(Self { input, info })
     }

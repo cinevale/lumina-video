@@ -74,8 +74,14 @@ fn fixture() -> Option<PathBuf> {
     dir
 }
 
+/// The open-time test runs alone: the others hold this shared (through their server) while they run; CPU taken by
+/// their decoding, beside it, slowed its open past the limit. A test holds one server at a time (a second read, with
+/// the writer waiting between, would wait forever).
+static ALONE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 struct Server {
     url: String,
+    _beside: Option<std::sync::RwLockReadGuard<'static, ()>>,
     log: Arc<Mutex<Vec<(Instant, String)>>>,
     stop: Arc<AtomicBool>,
 }
@@ -107,6 +113,16 @@ impl Server {
 /// Serves `dir` with `delay` before each answer. `live`: each variant playlist is a window of the last five segments
 /// of those "made" so far (six at the start, one more every segment's length), with no end.
 fn serve(dir: PathBuf, delay: Duration, live: bool) -> Server {
+    let beside = ALONE
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut server = serve_alone(dir, delay, live);
+    server._beside = Some(beside);
+    server
+}
+
+/// [`serve`], for the test that runs alone (holding [`ALONE`]).
+fn serve_alone(dir: PathBuf, delay: Duration, live: bool) -> Server {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -173,18 +189,22 @@ fn serve(dir: PathBuf, delay: Duration, live: bool) -> Server {
     }
     Server {
         url: format!("http://127.0.0.1:{port}/master.m3u8"),
+        _beside: None,
         log,
         stop,
     }
 }
 
 fn live_window(vod: &str, elapsed: Duration) -> String {
-    let segments: Vec<(&str, &str)> = {
+    // (discontinuity before it, #EXTINF, address) for each segment.
+    let segments: Vec<(bool, &str, &str)> = {
         let lines: Vec<&str> = vod.lines().collect();
-        lines
-            .windows(2)
-            .filter(|w| w[0].starts_with("#EXTINF"))
-            .map(|w| (w[0], w[1]))
+        (1..lines.len())
+            .filter(|&i| lines[i - 1].starts_with("#EXTINF"))
+            .map(|i| {
+                let cut = i >= 2 && lines[i - 2] == "#EXT-X-DISCONTINUITY";
+                (cut, lines[i - 1], lines[i])
+            })
             .collect()
     };
     let made = (6 + (elapsed.as_millis() / SEGMENT.as_millis()) as usize).min(segments.len());
@@ -192,7 +212,10 @@ fn live_window(vod: &str, elapsed: Duration) -> String {
     let mut out = format!(
         "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:{first}\n"
     );
-    for (inf, uri) in &segments[first..made] {
+    for (cut, inf, uri) in &segments[first..made] {
+        if *cut {
+            out.push_str("#EXT-X-DISCONTINUITY\n");
+        }
         out.push_str(&format!("{inf}\n{uri}\n"));
     }
     out
@@ -213,8 +236,11 @@ fn segment_number(path: &str) -> Option<(usize, u64)> {
 #[test]
 fn a_live_stream_opens_with_one_segment_per_quality_at_once() {
     let Some(dir) = fixture() else { return };
+    let _alone = ALONE
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let delay = Duration::from_millis(400);
-    let server = serve(dir, delay, true);
+    let server = serve_alone(dir, delay, true);
     let provider = provider();
     let started = Instant::now();
     let demuxer = provider.open(&server.url).expect("open");
@@ -490,4 +516,448 @@ fn a_cancelled_reader_ends_and_the_player_reads_on() {
         "cancelled: the end, packets or not"
     );
     read_until(&mut *video, "the player's packets", |_, _, _| true);
+}
+
+/// Twelve seconds in two qualities, sound in each, as `kind`: "fmp4" (fMP4 segments), "aes" (AES-128 encrypted,
+/// key `key.bin`), "renditions" (the sound in two renditions of its own, English and French), or "ad" (a live channel
+/// whose second half is another clip, its clock starting over after a discontinuity).
+fn build_kind(dir: &Path, kind: &str) -> bool {
+    let run = |args: &[&str]| {
+        std::process::Command::new("ffmpeg")
+            .args(["-hide_banner", "-loglevel", "error", "-y"])
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    let input = |video: &str, tone: &str| -> Vec<String> {
+        [
+            "-f".into(),
+            "lavfi".into(),
+            "-i".into(),
+            format!("{video}=s=320x180:r=25:d=12"),
+            "-f".into(),
+            "lavfi".into(),
+            "-i".into(),
+            format!("sine=frequency={tone}:sample_rate=48000:duration=12"),
+        ]
+        .into()
+    };
+    let common: Vec<&str> = vec![
+        "-filter_complex",
+        "[0:v]split=2[a][b];[b]scale=160:90[b2]",
+        "-map",
+        "[a]",
+        "-map",
+        "[b2]",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-g",
+        "25",
+        "-sc_threshold",
+        "0",
+        "-b:v:0",
+        "600k",
+        "-b:v:1",
+        "200k",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "64k",
+        "-f",
+        "hls",
+        "-hls_time",
+        "2",
+        "-hls_playlist_type",
+        "vod",
+        "-master_pl_name",
+        "master.m3u8",
+    ];
+    let with = |extra: &[&str], inputs: Vec<String>| {
+        let mut args: Vec<&str> = inputs.iter().map(String::as_str).collect();
+        args.extend_from_slice(&common);
+        args.extend_from_slice(extra);
+        run(&args)
+    };
+    match kind {
+        "fmp4" => with(
+            &[
+                "-map",
+                "1:a",
+                "-map",
+                "1:a",
+                "-hls_segment_type",
+                "fmp4",
+                "-hls_fmp4_init_filename",
+                "init_%v.mp4",
+                "-var_stream_map",
+                "v:0,a:0 v:1,a:1",
+                "-hls_segment_filename",
+                "s_%v_%d.m4s",
+                "v_%v.m3u8",
+            ],
+            input("testsrc2", "440"),
+        ),
+        "aes" => {
+            let info = format!("key.bin\n{}\n", dir.join("key.bin").display());
+            std::fs::write(dir.join("key.bin"), b"0123456789abcdef").is_ok()
+                && std::fs::write(dir.join("keyinfo"), info).is_ok()
+                && with(
+                    &[
+                        "-map",
+                        "1:a",
+                        "-map",
+                        "1:a",
+                        "-hls_key_info_file",
+                        "keyinfo",
+                        "-var_stream_map",
+                        "v:0,a:0 v:1,a:1",
+                        "-hls_segment_filename",
+                        "s_%v_%d.ts",
+                        "v_%v.m3u8",
+                    ],
+                    input("testsrc2", "440"),
+                )
+        }
+        "renditions" => {
+            let mut inputs = input("testsrc2", "440");
+            inputs.extend(
+                [
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=880:sample_rate=48000:duration=12",
+                ]
+                .map(String::from),
+            );
+            with(
+                &[
+                    "-map",
+                    "1:a",
+                    "-map",
+                    "2:a",
+                    "-var_stream_map",
+                    "a:0,agroup:aud,language:en,name:English,default:yes \
+                     a:1,agroup:aud,language:fr,name:French v:0,agroup:aud v:1,agroup:aud",
+                    "-hls_segment_filename",
+                    "s_%v_%d.ts",
+                    "v_%v.m3u8",
+                ],
+                inputs,
+            )
+        }
+        "ad" => {
+            // Two clips, each its own clock; the channel plays the first, then (after a discontinuity) the second.
+            let ok = ["show", "ad"]
+                .iter()
+                .zip([("testsrc2", "440"), ("smptebars", "880")])
+                .all(|(name, (video, tone))| {
+                    std::fs::create_dir_all(dir.join(name)).is_ok()
+                        && with(
+                            &[
+                                "-map",
+                                "1:a",
+                                "-map",
+                                "1:a",
+                                "-var_stream_map",
+                                "v:0,a:0 v:1,a:1",
+                                "-hls_segment_filename",
+                                &format!("{name}/s_%v_%d.ts"),
+                                &format!("{name}/v_%v.m3u8"),
+                            ],
+                            input(video, tone),
+                        )
+                });
+            ok && (0..2).all(|v| {
+                let read =
+                    |name: &str| std::fs::read_to_string(dir.join(format!("{name}/v_{v}.m3u8")));
+                let (Ok(show), Ok(ad)) = (read("show"), read("ad")) else {
+                    return false;
+                };
+                let segments = |body: &str, name: &str| -> String {
+                    body.lines()
+                        .filter(|l| l.starts_with("#EXTINF") || !l.starts_with('#'))
+                        .map(|l| {
+                            if l.starts_with('#') {
+                                format!("{l}\n")
+                            } else {
+                                format!("{name}/{l}\n")
+                            }
+                        })
+                        .collect()
+                };
+                let body = format!(
+                    "#EXTM3U\n#EXT-X-TARGETDURATION:2\n{}#EXT-X-DISCONTINUITY\n{}",
+                    segments(&show, "show"),
+                    segments(&ad, "ad")
+                );
+                std::fs::write(dir.join(format!("v_{v}.m3u8")), body).is_ok()
+            }) && std::fs::copy(dir.join("show/master.m3u8"), dir.join("master.m3u8")).is_ok()
+        }
+        _ => false,
+    }
+}
+
+fn fixture_kind(kind: &'static str) -> Option<PathBuf> {
+    static BUILT: Mutex<Vec<(&str, Option<PathBuf>)>> = Mutex::new(Vec::new());
+    if !common::ffmpeg_available() {
+        eprintln!("ffmpeg missing, skipping");
+        return None;
+    }
+    let mut built = BUILT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, dir)) = built.iter().find(|(k, _)| *k == kind) {
+        return dir.clone();
+    }
+    let dir = common::scratch_dir(&format!("hls-engine-{kind}"));
+    let dir = build_kind(&dir, kind).then_some(dir);
+    if dir.is_none() {
+        common::fixture_failed(&format!("ffmpeg cannot build the {kind} stream"));
+    }
+    built.push((kind, dir.clone()));
+    dir
+}
+
+/// Decodes through the player until `until` of video has played (from the first frame), the frames' times in order.
+fn play(url: &str, until: Duration) -> (MediaVideoDecoder, Vec<Duration>) {
+    let mut providers: MediaProviders = default_providers().unwrap();
+    providers.demuxer = Arc::new(provider());
+    let mut decoder = MediaVideoDecoder::open(url, Arc::new(providers)).expect("open");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut times: Vec<Duration> = Vec::new();
+    while times
+        .last()
+        .zip(times.first())
+        .is_none_or(|(l, f)| l.saturating_sub(*f) < until)
+    {
+        assert!(Instant::now() < deadline, "played {:?}", times.last());
+        if let Some(frame) = decoder.decode_next().expect("decode") {
+            times.push(frame.pts);
+        }
+    }
+    (decoder, times)
+}
+
+/// fMP4 segments (an init segment, then fragments): lumina's HLS plays them, quality changes included, and reads each
+/// quality's init segment once.
+#[test]
+fn fmp4_segments_are_played_by_the_engine() {
+    let Some(dir) = fixture_kind("fmp4") else {
+        return;
+    };
+    let server = serve(dir, Duration::ZERO, false);
+    let provider = provider();
+    let mut video = provider.open(&server.url).expect("open");
+    assert!(video.switches_at_boundaries(), "lumina's HLS, not FFmpeg's");
+    let info = video.info().clone();
+    let low = (0..2).min_by_key(|&p| info.programs[p].bit_rate).unwrap();
+    let high = 1 - low;
+    video.set_active_streams(&[low]).unwrap();
+    // fMP4 keeps the encoder's clock (1/12800 here), not MPEG-TS's 90 kHz.
+    let (num, den) = info.streams[low].time_base;
+    read_until(&mut *video, "two seconds of the low quality", |s, at, _| {
+        assert_eq!(s, low);
+        at * i64::from(num) > 2 * i64::from(den)
+    });
+    video.set_active_streams(&[high, low]).unwrap();
+    // Read flat out, the low quality (all of it stored) outruns the fetcher; the player reads at the pace it plays.
+    // So: the high quality's last segment fetched first (waiting on the server's log), then the change is at the
+    // next boundary.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !server.requests().contains(&format!("s_{high}_5.m4s")) {
+        assert!(Instant::now() < deadline, "the high quality wasn't fetched");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    read_until(&mut *video, "the high quality", |s, _, key| {
+        if s == high {
+            assert!(key, "starts at a keyframe");
+        }
+        s == high
+    });
+    let (_, times) = play(&server.url, Duration::from_secs(4));
+    assert!(times.windows(2).all(|w| w[0] < w[1]), "frames in order");
+    // Two opens, each reading a quality's init segment at most twice (its probe, then the fetcher).
+    for q in 0..2 {
+        let reads = server
+            .requests()
+            .iter()
+            .filter(|r| **r == format!("init_{q}.mp4"))
+            .count();
+        assert!(
+            (1..=4).contains(&reads),
+            "init_{q} read {reads} times: {:?}",
+            server.requests()
+        );
+    }
+}
+
+/// AES-128 segments are decrypted by lumina's HLS (the key read once), and a wrong key plays nothing rather than
+/// noise, without hanging.
+#[test]
+fn aes_128_segments_are_decrypted_and_a_wrong_key_refused() {
+    let Some(dir) = fixture_kind("aes") else {
+        return;
+    };
+    let server = serve(dir.clone(), Duration::ZERO, false);
+    let demuxer = provider().open(&server.url).expect("open");
+    assert!(
+        demuxer.switches_at_boundaries(),
+        "lumina's HLS, not FFmpeg's"
+    );
+    drop(demuxer);
+    let (_, times) = play(&server.url, Duration::from_secs(6));
+    assert!(times.windows(2).all(|w| w[0] < w[1]), "frames in order");
+    let keys = server.requests().iter().filter(|r| *r == "key.bin").count();
+    assert!(keys <= 6, "the key read {keys} times");
+
+    let wrong = common::scratch_dir("hls-engine-aes-wrong");
+    for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+        std::fs::copy(entry.path(), wrong.join(entry.file_name())).unwrap();
+    }
+    std::fs::write(wrong.join("key.bin"), b"not the right key").unwrap();
+    drop(server);
+    let server = serve(wrong, Duration::ZERO, false);
+    let started = Instant::now();
+    if let Ok(mut demuxer) = provider().open(&server.url) {
+        let mut read = 0;
+        while let Ok(Some(_)) = demuxer.read() {
+            read += 1;
+            assert!(
+                read < 100_000 && started.elapsed() < Duration::from_secs(30),
+                "played on"
+            );
+        }
+    }
+    assert!(started.elapsed() < Duration::from_secs(30));
+}
+
+/// Sound in renditions of its own: each is a sound track with its language; the sound reader reads the one chosen,
+/// and a change of language goes on from where the sound was; a reader asked for everything (a recording) gets the
+/// video and every language, in time order.
+#[test]
+fn sound_renditions_are_tracks_read_from_their_own_playlists() {
+    let Some(dir) = fixture_kind("renditions") else {
+        return;
+    };
+    let server = serve(dir, Duration::ZERO, false);
+    let provider = provider();
+    let mut sound = provider.open(&server.url).expect("open");
+    assert!(sound.switches_at_boundaries(), "lumina's HLS, not FFmpeg's");
+    let info = sound.info().clone();
+    let tracks: Vec<_> = info
+        .streams
+        .iter()
+        .filter(|s| s.kind == StreamKind::Audio)
+        .map(|s| (s.index, s.language.clone(), s.default))
+        .collect();
+    assert_eq!(tracks.len(), 2, "{tracks:?}");
+    let (en, fr) = (tracks[0].0, tracks[1].0);
+    assert_eq!(tracks[0].1.as_deref(), Some("en"));
+    assert!(tracks[0].2 && !tracks[1].2, "English is the default");
+    assert!(info
+        .programs
+        .iter()
+        .all(|p| p.streams.contains(&en) && p.streams.contains(&fr)));
+
+    sound.set_active_streams(&[en]).unwrap();
+    let mut last = 0;
+    read_until(&mut *sound, "five seconds of English", |s, at, _| {
+        assert_eq!(s, en);
+        last = at;
+        at > 5 * 90_000
+    });
+    let french_before = server
+        .requests()
+        .iter()
+        .filter(|r| r.starts_with("s_French"))
+        .count();
+    assert!(
+        french_before <= 1,
+        "French fetched unasked: {:?}",
+        server.requests()
+    );
+    sound.set_active_streams(&[fr]).unwrap();
+    read_until(&mut *sound, "French", |s, at, _| {
+        assert_eq!(s, fr);
+        assert!(
+            at > last - 3 * 90_000,
+            "French from the start ({at}), not from where the sound was ({last})"
+        );
+        true
+    });
+
+    let mut all = provider.open(&server.url).expect("open");
+    let (mut saw_video, mut saw_en, mut saw_fr) = (false, false, false);
+    let mut previous: Option<i64> = None;
+    // Only a PES's first AAC frame has a time (the ones after it, none: read as 0 here).
+    read_until(
+        &mut *all,
+        "video and both languages past four seconds",
+        |s, at, _| {
+            if at == 0 {
+                return false;
+            }
+            saw_video |= info.streams[s].kind == StreamKind::Video;
+            saw_en |= s == en;
+            saw_fr |= s == fr;
+            if let Some(p) = previous {
+                assert!(at >= p - 90_000 / 2, "out of order: {p} then {at}");
+            }
+            previous = Some(at);
+            saw_video && saw_en && saw_fr && at > 4 * 90_000
+        },
+    );
+
+    let (decoder, times) = play(&server.url, Duration::from_secs(3));
+    assert!(times.windows(2).all(|w| w[0] < w[1]));
+    drop(decoder);
+}
+
+/// A live ad break: after a discontinuity the segments are another clip, its clock starting over. The player plays
+/// on through it, without stopping or an error.
+#[test]
+fn a_live_ad_break_plays_through_its_discontinuity() {
+    let Some(dir) = fixture_kind("ad") else {
+        return;
+    };
+    let server = serve(dir, Duration::ZERO, true);
+    let mut providers: MediaProviders = default_providers().unwrap();
+    providers.demuxer = Arc::new(provider());
+    let mut decoder = MediaVideoDecoder::open(&server.url, Arc::new(providers)).expect("open");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut frames = 0;
+    while !server.segments().iter().any(|s| s.starts_with("ad/")) || frames < 25 * 6 {
+        assert!(
+            Instant::now() < deadline,
+            "stalled after {frames} frames: {:?}",
+            server.segments()
+        );
+        if decoder
+            .decode_next()
+            .expect("decode through the break")
+            .is_some()
+        {
+            frames += 1;
+        }
+    }
+    let ad_frames_at = frames;
+    let until = Instant::now() + Duration::from_secs(30);
+    while frames < ad_frames_at + 25 * 4 {
+        assert!(
+            Instant::now() < until,
+            "stopped at the break: {frames} frames"
+        );
+        if decoder
+            .decode_next()
+            .expect("decode after the break")
+            .is_some()
+        {
+            frames += 1;
+        }
+    }
 }

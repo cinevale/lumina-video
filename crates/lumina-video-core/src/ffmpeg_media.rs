@@ -326,6 +326,10 @@ pub fn open_options(location: &str, network: &NetworkOptions) -> Vec<(&'static s
         // Web sources only: rtmp, rtsp or udp sources use their own protocols.
         if is_web_location(location) {
             options.push(("protocol_whitelist", NETWORK_PROTOCOLS.to_string()));
+            // HLS segments listed without a media extension (ad-tracking links that redirect to the `.ts`, as live
+            // channels' servers use) are refused by FFmpeg unless it isn't picky. What that check guards against,
+            // a playlist reaching beyond the web, the whitelist above already stops (FFmpeg's own advice for it).
+            options.push(("extension_picky", "0".to_string()));
         }
         if let Some(referer) = network
             .referer
@@ -1809,6 +1813,11 @@ mod tests {
             "never local files"
         );
         assert_eq!(
+            get("extension_picky").as_deref(),
+            Some("0"),
+            "segments without an extension, held to the web protocols"
+        );
+        assert_eq!(
             get("referer").as_deref(),
             Some("http://site.example/X-Evil: 1"),
             "no line breaks"
@@ -1834,7 +1843,7 @@ mod tests {
         // Other network protocols keep theirs; files get nothing.
         assert!(!open_options("rtmp://h/live", &NetworkOptions::default())
             .iter()
-            .any(|(k, _)| *k == "protocol_whitelist"));
+            .any(|(k, _)| *k == "protocol_whitelist" || *k == "extension_picky"));
         assert!(open_options("/tmp/a.mp4", &network).is_empty());
         assert!(open_options("file:///tmp/a.mp4", &network).is_empty());
     }

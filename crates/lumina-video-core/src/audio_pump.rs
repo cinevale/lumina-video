@@ -13,6 +13,11 @@ pub(crate) struct OutputPump {
     device_delay_samples: u64,
     output_channels: usize,
     empty_callback_count: u32,
+    /// How far the sound is held back now, and how far it should be (the user's positive delay), in interleaved
+    /// samples: silence counted as played makes up the difference, or sound skipped uncounted takes it back. Set
+    /// at the start of a callback, a frame boundary, so the channels stay in order.
+    held_back: u64,
+    hold_back: u64,
 }
 
 impl OutputPump {
@@ -30,6 +35,8 @@ impl OutputPump {
             device_delay_samples: 0,
             output_channels: output_channels.max(1),
             empty_callback_count: 0,
+            held_back: 0,
+            hold_back: 0,
         }
     }
 
@@ -84,6 +91,7 @@ impl OutputPump {
         }
 
         let vol = self.handle.effective_volume();
+        self.hold_back = self.handle.later_by_samples();
         let source_wide = self.handle.channels() as usize;
         self.consumer.set_frame_channels(source_wide);
         if source_wide > 2 && source_wide == self.output_channels {
@@ -172,7 +180,27 @@ impl OutputPump {
 
     #[inline]
     fn read_source_sample(&mut self) -> Option<f32> {
-        match self.consumer.read_sample() {
+        // Sound later: silence first, counted as played, so the picture's clock runs on while the sound waits.
+        if self.held_back < self.hold_back {
+            self.held_back += 1;
+            self.pending += 1;
+            return Some(0.0);
+        }
+        // Less later than before: the sound that far ahead is skipped, not counted, and catches up.
+        while self.held_back > self.hold_back {
+            match self.consumer.read_sample() {
+                ReadSample::Sample(_) => self.held_back -= 1,
+                other => return self.on_read(other),
+            }
+        }
+        let read = self.consumer.read_sample();
+        self.on_read(read)
+    }
+
+    /// A read's sample, or what its absence means (a flush, the end, an underrun).
+    #[inline]
+    fn on_read(&mut self, read: ReadSample) -> Option<f32> {
+        match read {
             ReadSample::Sample(s) => {
                 self.pending += 1;
                 Some(s)
@@ -181,6 +209,8 @@ impl OutputPump {
                 self.pending = 0;
                 self.consumed = 0;
                 self.reported = 0;
+                // After a seek the sound starts again from the new place: held back afresh.
+                self.held_back = 0;
                 self.handle.reset_samples_played();
                 self.consumer.acknowledge_flush();
                 None
@@ -221,5 +251,83 @@ mod gain_tests {
         );
         assert!((gain(0.9, 1.0) - 0.9).abs() < f32::EPSILON);
         assert!((gain(0.5, 0.5) - 0.25).abs() < f32::EPSILON);
+    }
+}
+
+#[cfg(test)]
+mod delay_tests {
+    use std::time::Duration;
+
+    use super::OutputPump;
+    use crate::audio::AudioHandle;
+    use crate::audio_ring_buffer::{audio_ring_buffer, RingBufferConfig};
+
+    /// 1 kHz stereo, so a millisecond is one frame (two samples).
+    fn rig() -> (
+        AudioHandle,
+        crate::audio_ring_buffer::RingBufferProducer,
+        OutputPump,
+    ) {
+        let handle = AudioHandle::new();
+        handle.set_audio_format(1000, 2);
+        handle.set_audio_base_pts(Duration::ZERO);
+        let (producer, consumer) = audio_ring_buffer(RingBufferConfig {
+            capacity_samples: 1 << 12,
+            prefill_samples: 2,
+        });
+        let pump = OutputPump::new(consumer, handle.clone(), 2);
+        handle.start_playback_epoch();
+        (handle, producer, pump)
+    }
+
+    /// Samples 1, 2, 3...: which of the sound came out, and where.
+    fn counting(from: usize, samples: usize) -> Vec<f32> {
+        (from..from + samples).map(|i| i as f32).collect()
+    }
+
+    #[test]
+    fn sound_later_plays_silence_first_and_the_clock_runs_through_it() {
+        let (handle, producer, mut pump) = rig();
+        handle.set_user_delay_us(10_000);
+        producer.write(&counting(1, 40));
+        let mut out = vec![-1.0f32; 60];
+        pump.fill_with(&mut out, true, |s| s);
+        assert_eq!(&out[..20], &[0.0; 20], "10 ms of silence");
+        assert_eq!(
+            &out[20..],
+            counting(1, 40).as_slice(),
+            "then the sound, in order"
+        );
+        // The picture's clock counted the silence: 30 ms in, while the sound is at 20 ms.
+        assert_eq!(handle.position_for_sync(), Duration::from_millis(30));
+    }
+
+    #[test]
+    fn less_delay_skips_the_sound_in_between_and_a_seek_holds_it_back_again() {
+        let (handle, producer, mut pump) = rig();
+        handle.set_user_delay_us(10_000);
+        producer.write(&counting(1, 200));
+        pump.fill_with(&mut [0.0f32; 40], true, |s| s);
+        // No delay now: the 10 ms the sound was behind is skipped, uncounted, so it's in step with the clock.
+        handle.set_user_delay_us(0);
+        let mut out = vec![0.0f32; 4];
+        pump.fill_with(&mut out, true, |s| s);
+        assert_eq!(out, counting(41, 4));
+        assert_eq!(handle.position_for_sync(), Duration::from_millis(22));
+        // A seek: the new place's sound is held back again from its start.
+        handle.set_user_delay_us(2_000);
+        producer.request_flush();
+        producer.write(&counting(1000, 8));
+        let mut out = vec![-1.0f32; 12];
+        pump.fill_with(&mut out, true, |s| s);
+        let sound_at = out
+            .iter()
+            .position(|&s| s == 1000.0)
+            .expect("the new sound plays");
+        assert!(out[..sound_at].iter().all(|&s| s == 0.0));
+        assert!(
+            sound_at >= 4,
+            "held back 2 ms (4 samples) after the seek: {out:?}"
+        );
     }
 }

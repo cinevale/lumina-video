@@ -54,8 +54,7 @@ impl Default for AudioConfig {
 /// The highest volume: twice the source's own level, as VLC allows.
 pub const MAX_VOLUME: u32 = 200;
 
-/// The furthest the user's audio delay goes either way: ten seconds (the picture can't run further ahead of the
-/// sound than the frames queued).
+/// The furthest the user's audio delay goes either way: ten seconds.
 pub const MAX_USER_DELAY_US: i64 = 10_000_000;
 
 /// Audio player handle for volume and mute control.
@@ -90,8 +89,9 @@ struct AudioHandleInner {
     /// Used to normalize audio position when comparing against video PTS.
     /// Positive = audio stream starts after video, negative = audio starts before video.
     stream_pts_offset_us: AtomicI64,
-    /// The user's audio delay in microseconds (VLC's): positive plays the sound later than the picture, so the
-    /// picture is chosen by a clock that far ahead of the sound's.
+    /// The user's audio delay in microseconds (VLC's): positive plays the sound later than the picture (the pump
+    /// plays that much silence first, counted as played, so the picture's clock runs on); negative moves the
+    /// picture's clock back.
     user_delay_us: AtomicI64,
     /// Video stream start time (stored as us+1, 0 = not set).
     /// Set by video player after video decoder init.
@@ -329,7 +329,8 @@ impl AudioHandle {
     pub fn position_for_sync(&self) -> Duration {
         let raw_pos = self.position();
         let offset_us = self.inner.stream_pts_offset_us.load(Ordering::Relaxed);
-        let delay_us = self.inner.user_delay_us.load(Ordering::Relaxed);
+        // Sound later is played by the pump (silence first, counted as played); only sound earlier moves this clock.
+        let delay_us = self.inner.user_delay_us.load(Ordering::Relaxed).min(0);
 
         if delay_us != 0 {
             // Before the sound starts it stays at zero: the stall checks read zero as "not started".
@@ -363,6 +364,15 @@ impl AudioHandle {
     /// The user's audio delay, in microseconds.
     pub fn user_delay_us(&self) -> i64 {
         self.inner.user_delay_us.load(Ordering::Relaxed)
+    }
+
+    /// A positive delay as interleaved samples of the sound's format, whole frames only (zero when none or
+    /// negative): what the output pump holds the sound back by.
+    pub(crate) fn later_by_samples(&self) -> u64 {
+        let delay_us = u64::try_from(self.user_delay_us()).unwrap_or(0);
+        let rate = u64::from(self.inner.sample_rate.load(Ordering::Relaxed));
+        let channels = u64::from(self.inner.channels.load(Ordering::Relaxed)).max(1);
+        delay_us.saturating_mul(rate) / 1_000_000 * channels
     }
 
     /// Clears the stream PTS offset (for new video).
@@ -1187,9 +1197,10 @@ mod tests {
         h.start_playback_epoch();
         h.set_native_position(Duration::from_secs(10));
         assert_eq!(h.position_for_sync(), Duration::from_secs(10));
-        // Sound 0.5 s later: the picture runs half a second ahead of it.
+        // Sound 0.5 s later: played late by the pump, the picture's clock doesn't move.
         h.set_user_delay_us(500_000);
-        assert_eq!(h.position_for_sync(), Duration::from_millis(10_500));
+        assert_eq!(h.position_for_sync(), Duration::from_secs(10));
+        assert_eq!(h.later_by_samples(), 24_000 * 2, "48 kHz stereo");
         h.set_user_delay_us(-2_000_000);
         assert_eq!(h.position_for_sync(), Duration::from_secs(8));
         h.set_user_delay_us(-20_000_000);

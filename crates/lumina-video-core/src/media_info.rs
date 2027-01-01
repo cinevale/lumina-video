@@ -319,7 +319,8 @@ fn attribute<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
 }
 
 pub fn finish_variants(mut found: Vec<Variant>) -> Vec<Variant> {
-    found.sort_by(|a, b| b.height.cmp(&a.height).then(b.bitrate.cmp(&a.bitrate)));
+    // Best first by bitrate: a variant whose size isn't known yet still sorts where it belongs.
+    found.sort_by(|a, b| b.bitrate.cmp(&a.bitrate).then(b.height.cmp(&a.height)));
     found.dedup_by(|a, b| a.bitrate == b.bitrate && a.height == b.height);
     for (i, v) in found.iter_mut().enumerate() {
         v.index = i as u32;

@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -251,17 +251,35 @@ pub struct VariantMap {
 }
 
 pub fn variant_map(info: &ContainerInfo) -> VariantMap {
+    variant_map_with(info, &[])
+}
+
+/// The variants of `info`'s programs, best first, each mapped back to its program; a size FFmpeg doesn't know yet
+/// (a variant it hasn't decoded) is taken from `declared`, the master playlist's variants, matched by bandwidth.
+pub fn variant_map_with(info: &ContainerInfo, declared: &[Variant]) -> VariantMap {
+    let declared_size = |bitrate: u64| {
+        declared
+            .iter()
+            .find(|d| d.bitrate == bitrate)
+            .map(|d| (d.width, d.height))
+    };
     let found: Vec<Variant> = info
         .programs
         .iter()
         .filter(|p| p.bit_rate > 0 && program_video_stream(info, p.index).is_some())
-        .map(|p| Variant {
-            index: 0,
-            bitrate: p.bit_rate,
-            width: p.width,
-            height: p.height,
-            codecs: None,
-            uri: Some(p.index.to_string()),
+        .map(|p| {
+            let (width, height) = match (p.width, p.height) {
+                (Some(w), Some(h)) => (Some(w), Some(h)),
+                _ => declared_size(p.bit_rate).unwrap_or((p.width, p.height)),
+            };
+            Variant {
+                index: 0,
+                bitrate: p.bit_rate,
+                width,
+                height,
+                codecs: None,
+                uri: Some(p.index.to_string()),
+            }
         })
         .collect();
     let variants = crate::media_info::finish_variants(found);
@@ -346,6 +364,8 @@ pub struct MediaVideoDecoder {
 }
 
 const PACING_LEAD: Duration = Duration::from_millis(300);
+/// How long opening waits for the master playlist's declared variant sizes (a small, usually cached request).
+const DECLARED_SIZES_DEADLINE: Duration = Duration::from_secs(2);
 const MAX_PENDING_HDR10_PLUS: usize = 64;
 const PACING_SLICE: Duration = Duration::from_millis(10);
 /// A forward jump this big between released frames is picture the file or the stream lost (a dropout, an outage), not
@@ -421,7 +441,18 @@ impl MediaVideoDecoder {
             .open_cancellable(url, Arc::clone(&cancel))
             .map_err(video_error)?;
         let info = demuxer.info().clone();
-        let map = variant_map(&info);
+        let mut map = variant_map(&info);
+        // FFmpeg knows the sizes only of the variants it decoded while opening: the others' come from the master
+        // playlist (one small request, bounded; without it they're listed by bitrate alone).
+        if map.variants.len() > 1
+            && map.variants.iter().any(|v| v.height.is_none())
+            && !cancel.load(Ordering::Acquire)
+        {
+            let declared = crate::network::fetch_variants_within(url, DECLARED_SIZES_DEADLINE);
+            if !declared.is_empty() {
+                map = variant_map_with(&info, &declared);
+            }
+        }
         let adaptive = AbrController::new(&map.variants).map(|abr| {
             let active = abr.current();
             Adaptive {
@@ -1379,6 +1410,33 @@ mod tests {
         assert_eq!(map.program_of, vec![0, 2, 1]);
         assert!(map.variants.iter().all(|v| v.uri.is_none()));
         assert_eq!(map.variants[1].index, 1);
+    }
+
+    /// Regression: a live channel's variants that FFmpeg hadn't decoded at open had no height (read as 0), so the
+    /// quality list said "0p" three times and ordered them below 360p though they were 480p to 1080p. Sizes missing
+    /// from FFmpeg now come from the master playlist's declarations (matched by bandwidth), and the best comes first
+    /// by bitrate even where a size is unknown.
+    #[test]
+    fn missing_sizes_come_from_the_master_playlist_and_the_best_comes_first() {
+        let mut info = hls_info();
+        for p in &mut info.programs[1..] {
+            (p.width, p.height) = (None, None);
+        }
+        // Without declarations: by bitrate, the unknown sizes still in their place.
+        let bare = variant_map(&info);
+        let rates: Vec<_> = bare.variants.iter().map(|v| v.bitrate).collect();
+        assert_eq!(rates, vec![1_500_000, 800_000, 400_000]);
+        assert_eq!(bare.variants[1].height, None);
+        assert_eq!(bare.program_of, vec![0, 2, 1]);
+        // With the master's declarations: every size known.
+        let declared = crate::media_info::parse_hls_master(
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=400000,RESOLUTION=320x180\nlow.m3u8\n\
+             #EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=480x270\nmid.m3u8\n",
+        );
+        let filled = variant_map_with(&info, &declared);
+        let heights: Vec<_> = filled.variants.iter().map(|v| v.height).collect();
+        assert_eq!(heights, vec![Some(360), Some(270), Some(180)]);
+        assert_eq!(filled.program_of, vec![0, 2, 1]);
     }
 
     #[test]

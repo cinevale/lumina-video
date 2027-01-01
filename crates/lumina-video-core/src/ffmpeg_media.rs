@@ -200,8 +200,9 @@ fn container_info(input: &ffmpeg::format::context::Input) -> ContainerInfo {
             programs.push(ProgramInfo {
                 index: i,
                 bit_rate,
-                width: video.map(|v| v.width),
-                height: video.map(|v| v.height),
+                // Zero until FFmpeg decodes the variant: not known, rather than 0 pixels.
+                width: video.map(|v| v.width).filter(|&w| w > 0),
+                height: video.map(|v| v.height).filter(|&h| h > 0),
                 streams: ids,
             });
         }

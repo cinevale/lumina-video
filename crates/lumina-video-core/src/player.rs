@@ -74,9 +74,15 @@ pub(crate) fn audio_selection_route(
         target_os = "windows"
     )
 ))]
+/// Everything the listener set on the player's handle before its audio worker started (the app sets them right after
+/// opening), carried to the worker's own handle: volume, mute, equalizer, effects, stereo mode and audio delay.
 fn transfer_gain(from: &AudioHandle, to: &AudioHandle) {
     to.set_volume(from.volume());
     to.set_muted(from.is_muted());
+    to.set_equalizer(from.equalizer());
+    to.set_audio_effects(from.audio_effects());
+    to.set_stereo_mode(from.stereo_mode());
+    to.set_user_delay_us(from.user_delay_us());
 }
 
 pub(crate) fn ffmpeg_requested(value: Option<&str>) -> bool {
@@ -1301,10 +1307,27 @@ mod tests {
         let before = AudioHandle::new();
         before.set_volume(35);
         before.set_muted(true);
+        let equalizer = crate::equalizer::EQ_PRESETS.get(1).map(|(_, eq)| *eq);
+        before.set_equalizer(equalizer);
+        let effects = crate::audio_effects::AudioEffects {
+            compressor: true,
+            widening: 0.5,
+            normalize: true,
+        };
+        before.set_audio_effects(effects);
+        before.set_stereo_mode(crate::audio_effects::StereoMode::Reverse);
+        before.set_user_delay_us(-250_000);
         let worker = AudioHandle::new();
         transfer_gain(&before, &worker);
         assert_eq!(worker.volume(), 35);
         assert!(worker.is_muted());
+        assert_eq!(worker.equalizer(), equalizer);
+        assert_eq!(worker.audio_effects(), effects);
+        assert_eq!(
+            worker.stereo_mode(),
+            crate::audio_effects::StereoMode::Reverse
+        );
+        assert_eq!(worker.user_delay_us(), -250_000);
     }
 
     #[test]

@@ -998,6 +998,8 @@ impl Drop for AudioThread {
 struct AudioCommandContext<'a> {
     media: &'a Option<crate::media_info::MediaInfoHandle>,
     player_channels: u16,
+    /// Binaural on a two-channel device, at this rate: a track change picks the fold for the new track's channels.
+    binaural_rate: Option<u32>,
 }
 
 #[cfg(all(
@@ -1015,6 +1017,8 @@ trait AudioSource {
     fn select_track(&mut self, track: u32) -> Result<(), String>;
     fn set_output_rate(&mut self, sample_rate: u32);
     fn set_output_channels(&mut self, channels: u16);
+    /// The selected track's own channel count.
+    fn source_channels(&self) -> u16;
 }
 
 #[cfg(all(
@@ -1028,6 +1032,10 @@ trait AudioSource {
 impl AudioSource for AudioDecoder {
     fn decode_next(&mut self) -> Result<Option<crate::audio::AudioSamples>, String> {
         AudioDecoder::decode_next(self).map_err(|e| e.to_string())
+    }
+
+    fn source_channels(&self) -> u16 {
+        AudioDecoder::source(self).channels
     }
 
     fn is_eof(&self) -> bool {
@@ -1235,7 +1243,28 @@ fn process_audio_command<P: AudioTransport, D: AudioSource>(
             if !publish_accepted_audio_track(selected.is_ok(), media, track) {
                 return CommandResult::Continue(None);
             }
-            decoder.set_output_channels(context.player_channels);
+            let channels = match context.binaural_rate {
+                Some(rate) => {
+                    // The device stays at two: a surround track is folded, a stereo one plays as it is.
+                    let plan = crate::audio_mix::plan_mix(
+                        decoder.source_channels(),
+                        2,
+                        crate::audio_mix::MixMode::Binaural,
+                    );
+                    let fold = plan
+                        .binaural
+                        .then(|| crate::audio_mix::Virtualiser::new(plan.decode, rate))
+                        .flatten();
+                    let channels = fold
+                        .as_ref()
+                        .map_or(2, crate::audio_mix::Virtualiser::channels);
+                    feed.set_virtualiser(fold);
+                    channels
+                }
+                None => context.player_channels,
+            };
+            decoder.set_output_channels(channels);
+            handle.set_decoded_channels(channels);
             feed.flush();
             state.resume_at = Some(resume);
             if let Err(e) = decoder.seek(resume) {
@@ -1372,9 +1401,15 @@ fn audio_thread_main(
     };
 
     let device_channels = AudioPlayer::device_max_channels().unwrap_or(2);
-    let channels =
-        crate::audio_passthrough::pcm_output_channels(&decoder.source(), &caps, device_channels);
-    AudioDecoder::set_output_channels(&mut decoder, channels);
+    handle.set_device_channels(device_channels);
+    // Stereo (the default) plans as before; the other mix modes by their own table.
+    let mix = (caps.mix != crate::audio_mix::MixMode::Stereo)
+        .then(|| crate::audio_mix::plan_mix(decoder.source().channels, device_channels, caps.mix));
+    let channels = mix.map_or_else(
+        || crate::audio_passthrough::pcm_output_channels(&decoder.source(), &caps, device_channels),
+        |plan| plan.device,
+    );
+    AudioDecoder::set_output_channels(&mut decoder, mix.map_or(channels, |plan| plan.decode));
 
     let ring_config = RingBufferConfig::for_vod(device_sample_rate, channels);
     let (mut player, producer) = match AudioPlayer::new_ring_buffer_with_channels(
@@ -1390,21 +1425,40 @@ fn audio_thread_main(
             return;
         }
     };
-    let player_channels = player.channels();
-    if player_channels != channels {
+    let device_opened = player.channels();
+    // Binaural folds the decoder's channels to the device's two; otherwise the decoder makes what the device opened
+    // with (a device that refused the channels asked for gets its own count, folded by the decoder as before).
+    let binaural = mix
+        .filter(|plan| plan.binaural && device_opened == 2)
+        .and_then(|plan| crate::audio_mix::Virtualiser::new(plan.decode, device_sample_rate));
+    let player_channels = binaural
+        .as_ref()
+        .map_or(device_opened, crate::audio_mix::Virtualiser::channels);
+    // Binaural on a two-channel device, whatever the first track: a later track is folded by its own channels.
+    let binaural_rate = (caps.mix == crate::audio_mix::MixMode::Binaural && device_opened == 2)
+        .then_some(device_sample_rate);
+    if player_channels != mix.map_or(channels, |plan| plan.decode) {
         AudioDecoder::set_output_channels(&mut decoder, player_channels);
     }
+    handle.set_decoded_channels(player_channels);
+    tracing::info!(
+        "audio: mix {:?}, {} source channels, decoded to {player_channels}, device {device_opened}",
+        caps.mix,
+        decoder.source().channels
+    );
 
     // Finalize stream PTS offset now that we have audio metadata
     // (video start time was set by video_player before audio thread started)
     handle.finalize_stream_pts_offset(decoder.metadata().start_time);
 
     let mut feed = crate::ring_feed::RingFeed::new(producer, handle.clone(), device_sample_rate);
+    feed.set_virtualiser(binaural);
     let mut state = AudioWorkerState::new();
     if let Some(resume) = resume {
         let context = AudioCommandContext {
             media: &media,
             player_channels,
+            binaural_rate,
         };
         let mut replay = Vec::new();
         if let Some(track) = resume.track {
@@ -1448,6 +1502,7 @@ fn audio_thread_main(
                 &AudioCommandContext {
                     media: &media,
                     player_channels,
+                    binaural_rate,
                 },
             );
             if state.apply(result) {
@@ -1471,6 +1526,7 @@ fn audio_thread_main(
                 &AudioCommandContext {
                     media: &media,
                     player_channels,
+                    binaural_rate,
                 },
             );
             if state.apply(result) {
@@ -3584,6 +3640,10 @@ mod tests {
         }
 
         impl AudioSource for FakeSource {
+            fn source_channels(&self) -> u16 {
+                6
+            }
+
             fn decode_next(&mut self) -> Result<Option<crate::audio::AudioSamples>, String> {
                 if self.decoded == self.blocks {
                     return Ok(None);
@@ -3685,6 +3745,7 @@ mod tests {
                     &AudioCommandContext {
                         media: &self.media,
                         player_channels: 6,
+                        binaural_rate: None,
                     },
                 )
             }

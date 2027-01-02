@@ -66,6 +66,7 @@ fn receiver() -> AudioOutputCaps {
         ],
         max_carrier_rate: 192_000,
         hbr: true,
+        mix: lumina_video_core::audio_mix::MixMode::Stereo,
     }
 }
 

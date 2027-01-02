@@ -43,6 +43,7 @@ fn caps() -> AudioOutputCaps {
         passthrough: vec![BitstreamCodec::Ac3],
         max_carrier_rate: 48_000,
         hbr: false,
+        mix: lumina_video_core::audio_mix::MixMode::Stereo,
     }
 }
 

@@ -87,6 +87,8 @@ pub struct AudioOutputCaps {
     pub passthrough: Vec<BitstreamCodec>,
     pub max_carrier_rate: u32,
     pub hbr: bool,
+    /// How decoded sound's channels reach the device (VLC's mix mode); chosen at open.
+    pub mix: crate::audio_mix::MixMode,
 }
 
 impl Default for AudioOutputCaps {
@@ -97,6 +99,7 @@ impl Default for AudioOutputCaps {
             passthrough: Vec::new(),
             max_carrier_rate: 0,
             hbr: false,
+            mix: crate::audio_mix::MixMode::Stereo,
         }
     }
 }

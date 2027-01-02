@@ -449,6 +449,7 @@ fn receiver() -> AudioOutputCaps {
         ],
         max_carrier_rate: 192_000,
         hbr: true,
+        mix: crate::audio_mix::MixMode::Stereo,
     }
 }
 

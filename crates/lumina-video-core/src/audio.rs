@@ -121,6 +121,10 @@ struct AudioHandleInner {
     effects: AtomicU64,
     /// The stereo mode ([`crate::audio_effects::StereoMode`]) as a byte, read by the callback once per buffer.
     stereo_mode: AtomicU8,
+    /// The most channels the output device takes, once the audio worker has asked it (0 before).
+    device_channels: AtomicU32,
+    /// The channels the decoder makes for the device (more than the device gets with binaural; 0 before).
+    decoded_channels: AtomicU32,
 }
 
 impl AudioHandle {
@@ -151,6 +155,8 @@ impl AudioHandle {
                 eq_write: Mutex::new(()),
                 effects: AtomicU64::new(0),
                 stereo_mode: AtomicU8::new(0),
+                device_channels: AtomicU32::new(0),
+                decoded_channels: AtomicU32::new(0),
             }),
         }
     }
@@ -252,6 +258,33 @@ impl AudioHandle {
     /// The stereo mode.
     pub fn stereo_mode(&self) -> crate::audio_effects::StereoMode {
         crate::audio_effects::StereoMode::from_byte(self.inner.stereo_mode.load(Ordering::Acquire))
+    }
+
+    /// The most channels the output device takes, as the audio worker found when it opened it; `None` before.
+    pub fn device_channels(&self) -> Option<u16> {
+        u16::try_from(self.inner.device_channels.load(Ordering::Acquire))
+            .ok()
+            .filter(|&n| n > 0)
+    }
+
+    /// The channels the decoder makes: what the device gets, or 6 / 8 folded to 2 with binaural; `None` before the
+    /// audio worker has started.
+    pub fn decoded_channels(&self) -> Option<u16> {
+        u16::try_from(self.inner.decoded_channels.load(Ordering::Acquire))
+            .ok()
+            .filter(|&n| n > 0)
+    }
+
+    pub(crate) fn set_decoded_channels(&self, channels: u16) {
+        self.inner
+            .decoded_channels
+            .store(u32::from(channels), Ordering::Release);
+    }
+
+    pub(crate) fn set_device_channels(&self, channels: u16) {
+        self.inner
+            .device_channels
+            .store(u32::from(channels), Ordering::Release);
     }
 
     pub(crate) fn effects_word(&self) -> u64 {

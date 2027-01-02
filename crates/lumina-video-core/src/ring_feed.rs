@@ -14,6 +14,10 @@ pub struct RingFeed {
     awaiting_first: bool,
     /// Where the last written block ends.
     last_end: Option<Duration>,
+    /// Binaural: surround blocks folded to two channels before the ring (the callback then sees stereo), and the
+    /// buffer it writes into, kept between blocks.
+    virtualiser: Option<crate::audio_mix::Virtualiser>,
+    folded: Vec<f32>,
 }
 
 impl RingFeed {
@@ -24,7 +28,14 @@ impl RingFeed {
             rate,
             awaiting_first: true,
             last_end: None,
+            virtualiser: None,
+            folded: Vec::new(),
         }
+    }
+
+    /// Folds blocks of the virtualiser's channel count to two from now on (Binaural); `None` writes them as they are.
+    pub fn set_virtualiser(&mut self, virtualiser: Option<crate::audio_mix::Virtualiser>) {
+        self.virtualiser = virtualiser;
     }
 
     pub fn handle(&self) -> &AudioHandle {
@@ -59,19 +70,36 @@ impl RingFeed {
             }
         }
         self.last_end = Some(samples.pts + block_duration(samples));
+        // Binaural: a block of the virtualiser's channels becomes two (another count, after a track change the
+        // decoder couldn't widen, passes as it is).
+        let folded = match self.virtualiser.as_mut() {
+            Some(v) if v.channels() == samples.channels => {
+                v.process(&samples.data, &mut self.folded);
+                true
+            }
+            _ => false,
+        };
+        let channels = if folded { 2 } else { samples.channels };
         if self.awaiting_first {
             self.awaiting_first = false;
-            self.handle
-                .set_audio_format(self.rate, u32::from(samples.channels));
+            self.handle.set_audio_format(self.rate, u32::from(channels));
             // Counted from here in the same step as the new base: the device only resets the count when it reads
             // the flush, and position() would add everything played on the old clock until then.
             self.handle.reset_samples_played();
             self.handle.set_audio_base_pts(samples.pts);
         }
-        self.producer.write(&samples.data);
+        if folded {
+            self.producer.write(&self.folded);
+        } else {
+            self.producer.write(&samples.data);
+        }
     }
 
     pub fn flush(&mut self) {
+        if let Some(v) = self.virtualiser.as_mut() {
+            // No tail of the sound before a seek.
+            v.reset();
+        }
         self.producer.request_flush();
         self.awaiting_first = true;
         self.last_end = None;
@@ -245,5 +273,36 @@ mod tests {
         let f = feed();
         assert_eq!(f.set_speed(2.0), 24_000);
         assert_eq!(f.set_speed(0.5), 96_000);
+    }
+
+    /// Binaural: a 5.1 block goes into the ring as two channels, the clock counts two, and a flush leaves no tail; a
+    /// stereo block (after a track change the decoder couldn't widen) passes as it is.
+    #[test]
+    fn binaural_folds_surround_blocks_to_two_channels() {
+        let (producer, _consumer) = audio_ring_buffer(RingBufferConfig {
+            capacity_samples: 1 << 16,
+            prefill_samples: 0,
+        });
+        let handle = AudioHandle::new();
+        let mut feed = RingFeed::new(producer, handle.clone(), 48_000);
+        feed.set_virtualiser(crate::audio_mix::Virtualiser::new(6, 48_000));
+        let surround = AudioSamples {
+            data: vec![0.25; 480 * 6],
+            sample_rate: 48_000,
+            channels: 6,
+            pts: Duration::ZERO,
+        };
+        feed.write(&surround);
+        assert_eq!(handle.channels(), 2, "the callback sees stereo");
+        assert_eq!(feed.fill_level(), 480 * 2, "two samples a frame");
+        feed.flush();
+        let stereo = AudioSamples {
+            data: vec![0.5; 480 * 2],
+            sample_rate: 48_000,
+            channels: 2,
+            pts: Duration::from_millis(10),
+        };
+        feed.write(&stereo);
+        assert_eq!(handle.channels(), 2);
     }
 }

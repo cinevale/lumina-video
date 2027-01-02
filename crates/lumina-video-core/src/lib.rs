@@ -21,6 +21,7 @@ pub mod android_media;
 pub mod annexb;
 pub mod audio;
 pub mod audio_effects;
+pub mod audio_mix;
 pub mod audio_passthrough;
 pub mod audio_policy;
 #[cfg(any(

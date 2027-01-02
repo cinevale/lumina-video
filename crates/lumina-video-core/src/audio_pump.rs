@@ -237,6 +237,12 @@ impl OutputPump {
         let source_channels = self.handle.channels().clamp(1, 2) as usize;
         let output_channels = self.output_channels;
         let mut any_valid_in_callback = false;
+        // A bitstream passed through to a receiver is data, not sound: left as it is, as the effects are.
+        let stereo_mode = if self.handle.volume_applies() {
+            self.handle.stereo_mode()
+        } else {
+            crate::audio_effects::StereoMode::Stereo
+        };
 
         for frame in data.chunks_mut(output_channels) {
             self.apply_due_rate_changes();
@@ -279,6 +285,8 @@ impl OutputPump {
                 }
                 _ => (left, right),
             };
+            // A stereo mode picks which channel each speaker plays (a mono device mixes both anyway).
+            let (left, right) = stereo_mode.apply(left, right);
 
             if !valid {
                 for sample in frame.iter_mut() {
@@ -647,5 +655,48 @@ mod effects_tests {
                 compressor: false
             }
         );
+    }
+
+    /// Each stereo mode through the callback: which channel each speaker plays, taking effect on the next buffer; the
+    /// effects are left as they were; a bitstream passes untouched.
+    #[test]
+    fn stereo_modes_pick_the_channel_each_speaker_plays() {
+        use crate::audio_effects::StereoMode;
+        let (handle, producer, mut pump) = rig(2);
+        handle.set_audio_effects(AudioEffects {
+            widening: 0.5,
+            ..Default::default()
+        });
+        let before = handle.audio_effects();
+        handle.set_audio_effects(AudioEffects::default());
+        // Left at 0.5, right at -0.25, for a while.
+        let sound: Vec<f32> = (0..4_800).flat_map(|_| [0.5f32, -0.25]).collect();
+        let mut out = vec![0.0f32; sound.len()];
+        for (mode, want) in [
+            (StereoMode::Stereo, (0.5, -0.25)),
+            (StereoMode::Mono, (0.125, 0.125)),
+            (StereoMode::Left, (0.5, 0.5)),
+            (StereoMode::Right, (-0.25, -0.25)),
+            (StereoMode::Reverse, (-0.25, 0.5)),
+        ] {
+            handle.set_stereo_mode(mode);
+            assert_eq!(handle.stereo_mode(), mode);
+            producer.write(&sound);
+            pump.fill_with(&mut out, true, |s| s);
+            for frame in out.chunks(2) {
+                assert_eq!((frame[0], frame[1]), want, "{mode:?}");
+            }
+        }
+        // Effects and the stereo mode are set apart: neither changes the other.
+        handle.set_audio_effects(before);
+        handle.set_stereo_mode(StereoMode::Left);
+        assert_eq!(handle.audio_effects(), before);
+        handle.set_audio_effects(AudioEffects::default());
+        assert_eq!(handle.stereo_mode(), StereoMode::Left);
+        // A bitstream (the volume doesn't apply): untouched.
+        handle.set_bitstream(true);
+        producer.write(&sound);
+        pump.fill_with(&mut out, true, |s| s);
+        assert_eq!(out, sound, "a bitstream passes as it is");
     }
 }

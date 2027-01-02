@@ -21,6 +21,64 @@ impl AudioEffects {
     }
 }
 
+/// VLC's stereo modes (Audio ▸ Stereo Mode; `src/audio_output/output.c`, applied by its remap filter): which channel
+/// each speaker plays, for stereo sound. Applied after the effects and before the volume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StereoMode {
+    /// As it is.
+    #[default]
+    Stereo,
+    /// Both speakers play the two channels mixed: (left + right) / 2.
+    Mono,
+    /// Both speakers play the left channel (one language of a dual-language broadcast, a karaoke voice).
+    Left,
+    /// Both speakers play the right channel.
+    Right,
+    /// Left and right swapped.
+    Reverse,
+}
+
+impl StereoMode {
+    /// One frame's (left, right) as the speakers get them.
+    #[must_use]
+    pub fn apply(self, left: f32, right: f32) -> (f32, f32) {
+        match self {
+            Self::Stereo => (left, right),
+            Self::Mono => {
+                let mono = (left + right) * 0.5;
+                (mono, mono)
+            }
+            Self::Left => (left, left),
+            Self::Right => (right, right),
+            Self::Reverse => (right, left),
+        }
+    }
+
+    /// As one byte, for the callback's atomic.
+    #[must_use]
+    pub(crate) fn to_byte(self) -> u8 {
+        match self {
+            Self::Stereo => 0,
+            Self::Mono => 1,
+            Self::Left => 2,
+            Self::Right => 3,
+            Self::Reverse => 4,
+        }
+    }
+
+    /// From [`StereoMode::to_byte`]; anything else is `Stereo`.
+    #[must_use]
+    pub(crate) fn from_byte(byte: u8) -> Self {
+        match byte {
+            1 => Self::Mono,
+            2 => Self::Left,
+            3 => Self::Right,
+            4 => Self::Reverse,
+            _ => Self::Stereo,
+        }
+    }
+}
+
 /// VLC's compressor defaults (`modules/audio_filter/compressor.c`).
 const THRESHOLD_DB: f32 = -11.0;
 const RATIO: f32 = 4.0;
@@ -150,6 +208,31 @@ impl EffectsDsp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_stereo_mode_maps_the_channels_as_vlc() {
+        let modes = [
+            (StereoMode::Stereo, (1.0, 0.0), (0.2, -0.6)),
+            (StereoMode::Mono, (0.5, 0.5), (-0.2, -0.2)),
+            (StereoMode::Left, (1.0, 1.0), (0.2, 0.2)),
+            (StereoMode::Right, (0.0, 0.0), (-0.6, -0.6)),
+            (StereoMode::Reverse, (0.0, 1.0), (-0.6, 0.2)),
+        ];
+        for (mode, one, two) in modes {
+            assert_eq!(mode.apply(1.0, 0.0), one, "{mode:?}");
+            let (l, r) = mode.apply(0.2, -0.6);
+            assert!(
+                (l - two.0).abs() < 1e-6 && (r - two.1).abs() < 1e-6,
+                "{mode:?}: {l}, {r}"
+            );
+            assert_eq!(StereoMode::from_byte(mode.to_byte()), mode);
+        }
+        assert_eq!(
+            StereoMode::from_byte(200),
+            StereoMode::Stereo,
+            "an unknown byte"
+        );
+    }
 
     const RATE: u32 = 48_000;
 

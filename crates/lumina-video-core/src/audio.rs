@@ -13,7 +13,7 @@
 //! Audio serves as the master clock for A/V sync - video frames are
 //! presented relative to the audio playback position.
 
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -119,6 +119,8 @@ struct AudioHandleInner {
     /// The audio effects ([`crate::audio_effects::AudioEffects`]) in one word, read together by the callback: bit 0
     /// the compressor, bit 1 the normaliser, the high 32 bits the widening (`f32` bits).
     effects: AtomicU64,
+    /// The stereo mode ([`crate::audio_effects::StereoMode`]) as a byte, read by the callback once per buffer.
+    stereo_mode: AtomicU8,
 }
 
 impl AudioHandle {
@@ -148,6 +150,7 @@ impl AudioHandle {
                 eq_seq: AtomicU64::new(0),
                 eq_write: Mutex::new(()),
                 effects: AtomicU64::new(0),
+                stereo_mode: AtomicU8::new(0),
             }),
         }
     }
@@ -237,6 +240,18 @@ impl AudioHandle {
     /// The audio effects on.
     pub fn audio_effects(&self) -> crate::audio_effects::AudioEffects {
         effects_of(self.effects_word())
+    }
+
+    /// Which channel each speaker plays for stereo sound (VLC's stereo mode), from the next audio buffer.
+    pub fn set_stereo_mode(&self, mode: crate::audio_effects::StereoMode) {
+        self.inner
+            .stereo_mode
+            .store(mode.to_byte(), Ordering::Release);
+    }
+
+    /// The stereo mode.
+    pub fn stereo_mode(&self) -> crate::audio_effects::StereoMode {
+        crate::audio_effects::StereoMode::from_byte(self.inner.stereo_mode.load(Ordering::Acquire))
     }
 
     pub(crate) fn effects_word(&self) -> u64 {
